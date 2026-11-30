@@ -26,8 +26,10 @@ fi
 
 version="$(tr -d '[:space:]' < VERSION).0"
 
-(cd Demo && swift build -c release --static-swift-stdlib --product CAEPDemo)
-bin_dir=$(cd Demo && swift build -c release --static-swift-stdlib --show-bin-path)
+# swift-cross-ui 0.11 emits the same generated GIR constants twice. gold reports
+# that as multiple definitions of DBUS_PROXY_FLAGS_NONE and its two siblings.
+(cd Demo && swift build -c release --static-swift-stdlib -Xlinker --allow-multiple-definition --product CAEPDemo)
+bin_dir=$(cd Demo && swift build -c release --static-swift-stdlib -Xlinker --allow-multiple-definition --show-bin-path)
 
 binary="$bin_dir/CAEPDemo"
 if ldd "$binary" | grep -q "not found"; then
