@@ -95,7 +95,7 @@ The window has a top bar and two tabs.
 
 - **The stream:** the transmitter, the `stream_id` and the stream's status.
 - **Event types:** a picker of the CAEP event types, and **Update subscription**, which applies them to the stream (`updateStream`).
-- **Request verification** asks the transmitter for a verification event; **Reconnect** restarts the receiver.
+- **Request verification event** asks the transmitter for a verification event; **Reconnect** restarts the receiver.
 - **The event log:** each event received for the active account, with the action taken.
 
 It reacts to events about the signed-in person:
