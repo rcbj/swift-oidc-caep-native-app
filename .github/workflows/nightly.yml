@@ -21,6 +21,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Unit suite
-        run: docker run --rm -v "$PWD":/pkg -w /pkg swift:6.1-noble swift test
+        run: docker build --target test .
       - name: Live iya-sts
         run: python3 scripts/live_iya_sts.py

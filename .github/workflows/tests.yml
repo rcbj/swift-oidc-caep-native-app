@@ -3,9 +3,9 @@
 #
 # Runs the library's test suite, and builds the library and the demo app for macOS.
 #
-#   linux   `swift test` in the official Swift container: the XCTest suite against the strict in-memory
-#           OpenID Provider and SSF transmitter in Tests/OIDCCAEPClientTests. Everything but the Apple-only
-#           pieces (ASWebAuthenticationSession, Keychain, Secure Enclave) is covered here.
+#   linux   `docker build --target test .` in the Swift 6.1 image: the XCTest suite against the strict
+#           in-memory OpenID Provider and SSF transmitter in Tests/OIDCCAEPClientTests. Everything but the
+#           Apple-only pieces (ASWebAuthenticationSession, Keychain, Secure Enclave) is covered here.
 #   macos   `swift test`, then a debug build of the SwiftUI demo package (Demo/) and its app bundle
 #           (Demo/scripts/build-app.sh), which also compiles the library with the Apple-only pieces. The
 #           demo depends on the library by path, so a change to the library's API that breaks the demo
@@ -32,13 +32,12 @@ jobs:
   linux:
     name: Library tests (Linux, Swift 6.1)
     runs-on: ubuntu-latest
-    container: swift:6.1-noble
     steps:
       - name: Check out
         uses: actions/checkout@v7
 
-      - name: Test
-        run: swift test
+      - name: Unit suite
+        run: docker build --target test .
 
   macos:
     name: Library and demo (macOS)
