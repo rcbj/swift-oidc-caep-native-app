@@ -2,7 +2,7 @@
 
 An OpenID Connect client for native macOS applications, and a CAEP receiver. The Swift package product is `OIDCCAEPClient`. The client is public: Authorization Code with PKCE in the system browser, PAR, and DPoP. It is the native counterpart of [oidc-caep-client](https://github.com/rcbj/oidc-caep-client). It is related to the Node, JavaScript, and TypeScript client libraries and is not one of them.
 
-macOS 13 or later (`Package.swift` declares `.macOS(.v13)`). Swift tools 5.9. The Linux tests run in the `swift:6.1-noble` image. There is no npm package.
+macOS 13 or later (`Package.swift` declares `.macOS(.v13)`). Swift tools 5.9. The Linux unit suite is `docker build --target test .` (`swift:6.1-noble`). There is no npm package.
 
 Documentation: <https://rcbj.github.io/swift-oidc-caep-native-app/>. The license is the MIT License in `LICENSE`. `Package.swift` carries `SPDX-License-Identifier: MIT`. The Business Source License used by iya-sts does not apply here.
 
@@ -59,12 +59,12 @@ swift test
 On Linux:
 
 ```sh
-docker run --rm -v "$PWD":/pkg -w /pkg swift:6.1-noble swift test
+docker build --target test .
 ```
 
-The Linux run covers the suite except the Apple-only types (`KeychainTokenStore`, `KeychainKeyStore`, `SecureEnclaveKeyStore`, `SystemWebAuthenticator`), which compile only where Security, CryptoKit, and AuthenticationServices exist. The demo is a separate build: `cd Demo && swift build`.
+There is no container demo, so that stage is the only one and `docker build .` runs the tests as well. The Linux run covers the suite except the Apple-only types (`KeychainTokenStore`, `KeychainKeyStore`, `SecureEnclaveKeyStore`, `SystemWebAuthenticator`), which compile only where Security, CryptoKit, and AuthenticationServices exist. The demo is a separate build: `cd Demo && swift build`.
 
-`.github/workflows/tests.yml` runs `swift test` in the Swift 6.1 container and, on macOS, `swift test` plus a debug build of the demo app bundle (`CONFIGURATION=debug Demo/scripts/build-app.sh`), with `.build` and `Demo/.build` cached between runs. `appimage.yml` builds the Linux AppImage.
+`.github/workflows/tests.yml` runs `docker build --target test .` on Linux and, on macOS, `swift test` plus a debug build of the demo app bundle (`CONFIGURATION=debug Demo/scripts/build-app.sh`), with `.build` and `Demo/.build` cached between runs. `appimage.yml` builds the Linux AppImage. The live driver still runs `swift test --filter LiveIyaSTSTests` in `swift:6.1-noble` with the checkout mounted. That is the live script, not the unit suite.
 
 ### Live test against iya-sts
 
