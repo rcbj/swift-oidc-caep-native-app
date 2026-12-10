@@ -95,3 +95,7 @@ A release is a semantic-version tag on `main` and a GitHub Release. `publish.yml
 ## Changes
 
 Branch from `develop`. Open a pull request into `develop` and merge it there. The default branch is `main`, so a closing keyword on that pull request does not close the issue. Close the issue in a comment that names the `develop` commit. Then merge `develop` into `main` and fast-forward `develop` to that same commit so both branches name one hash. A release goes through a pull request from `develop` into `main`, merged with a merge commit: `publish.yml` releases only a commit that came from a pull request merged into `main`, so a direct push of `develop` to `main` is never released. A push to `main` also cancels the Tests run of the commit before it, so after a release merge, wait for its `publish` run to finish before pushing to `main` again.
+
+## Notes another agent kept about this repository
+
+On rcbj's workstation the Grok agent records what it learns about this repository outside the repository: topic files under `~/.grok/memory-v2/` (the iya-sts and id-proto-debugger workspaces hold most of the library and iya-pep notes) and the full text of its sessions in `~/.grok/sessions/session_search.sqlite` (table `session_docs`). Before deciding something was never recorded, search them: `grep -ril TERM ~/.grok/memory-v2/workspaces/*/topics ~/.grok/memory-v2/global/topics`. They may be out of date; check what they say against this repository.
