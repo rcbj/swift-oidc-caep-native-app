@@ -22,6 +22,10 @@ Documentation: <https://rcbj.github.io/swift-oidc-caep-native-app/>. The license
 | `Documentation` | The integration guide and the API reference. |
 | `docs` | The GitHub Pages site. |
 
+## Signature algorithms
+
+The "Signature algorithms" section (root `README.md`, `docs/index.md` and `Documentation/reference.md`, kept identical) names every JWS algorithm the library verifies, the `at_hash` table and what provides each algorithm. Keep it in step with `asymmetricJWSAlgorithms` (`Sources/OIDCCAEPClient/JOSE/JWS.swift`) and `tokenHashFunctions` (`OIDC/OIDCClient.swift`). `Tests/OIDCCAEPClientTests/SignatureVectorTests.swift` holds it: it runs the iya-sts interop vectors and fails if an allow-listed algorithm has no passing vector.
+
 ## Usage
 
 In `Package.swift`:

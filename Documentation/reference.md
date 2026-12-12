@@ -32,26 +32,67 @@ In Xcode: **File → Add Package Dependencies…**, the same URL, and the **OIDC
 
 ## Signature algorithms
 
-ID tokens, signed UserInfo responses and Security Event Tokens are verified with the asymmetric JWS algorithms in `asymmetricJWSAlgorithms` (`supportedIDTokenAlgorithms` is the same list). A public client has no secret, so `HS256`, `HS384` and `HS512` are refused.
+The library verifies JWS signatures on **ID Tokens**, **signed UserInfo responses** and **Security Event Tokens** (SETs). The allow-list is `asymmetricJWSAlgorithms` (`supportedIDTokenAlgorithms` is the same list). It is a public client, so it verifies no XML signatures and no HMAC.
 
-| `alg` | Key (JWK) | Implementation |
-|---|---|---|
-| `RS256` `RS384` `RS512` `PS256` `PS384` `PS512` | `RSA`, 2048 bits or more | swift-crypto (`_CryptoExtras`) |
-| `ES256` `ES384` `ES512` | `EC` `P-256` / `P-384` / `P-521` | swift-crypto |
-| `ES256K` (RFC 8812) | `EC` `secp256k1` | libsecp256k1 (vendored); a high-s signature is accepted |
-| `EdDSA` (RFC 8037) | `OKP` `Ed25519` or `Ed448`: the key's `crv` decides | swift-crypto (Ed25519), OpenSSL's curve448 code (Ed448, vendored) |
-| `Ed25519` (RFC 9864) | `OKP` `Ed25519` only | swift-crypto |
-| `ML-DSA-44` `ML-DSA-65` `ML-DSA-87` (FIPS 204, RFC 9964) | `AKP` with that `alg` | mldsa-native (vendored) |
-| `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s` (FIPS 205) | `AKP` with that `alg` | slhdsa-c (vendored) |
-| `ML-DSA-44-ES256` `ML-DSA-65-ES256` `ML-DSA-65-ES384` `ML-DSA-87-ES384` `ML-DSA-44-Ed25519` (draft-ietf-jose-pq-composite-sigs-07) | `AKP` with that `alg` | the two above together |
-| `ML-DSA-65-Ed25519` `ML-DSA-87-Ed448` (draft -03, dropped by -07) | `AKP` with that `alg` | the two above together |
+| Algorithm | Kind | Verified on | Notes |
+|---|---|---|---|
+| `RS256` | RSASSA-PKCS1-v1_5, SHA-256 | ID Tokens, UserInfo, SETs | `RSA` key, 2048 bits or more |
+| `RS384` | RSASSA-PKCS1-v1_5, SHA-384 | ID Tokens, UserInfo, SETs | `RSA` key, 2048 bits or more |
+| `RS512` | RSASSA-PKCS1-v1_5, SHA-512 | ID Tokens, UserInfo, SETs | `RSA` key, 2048 bits or more |
+| `PS256` | RSASSA-PSS, SHA-256 | ID Tokens, UserInfo, SETs | `RSA` key, 2048 bits or more |
+| `PS384` | RSASSA-PSS, SHA-384 | ID Tokens, UserInfo, SETs | `RSA` key, 2048 bits or more |
+| `PS512` | RSASSA-PSS, SHA-512 | ID Tokens, UserInfo, SETs | `RSA` key, 2048 bits or more |
+| `ES256` | ECDSA P-256, SHA-256 | ID Tokens, UserInfo, SETs | `EC` `P-256` |
+| `ES384` | ECDSA P-384, SHA-384 | ID Tokens, UserInfo, SETs | `EC` `P-384` |
+| `ES512` | ECDSA P-521, SHA-512 | ID Tokens, UserInfo, SETs | `EC` `P-521` |
+| `ES256K` | ECDSA secp256k1, SHA-256 (RFC 8812) | ID Tokens, UserInfo, SETs | `EC` `secp256k1`; a high-s signature is accepted |
+| `EdDSA` | EdDSA (RFC 8037): Ed25519 and Ed448 | ID Tokens, UserInfo, SETs | `OKP`; the key's `crv` (`Ed25519` or `Ed448`) decides, and the signature must fit that curve |
+| `Ed25519` | EdDSA Ed25519 (RFC 9864 name) | ID Tokens, UserInfo, SETs | `OKP` `Ed25519` only |
+| `ML-DSA-44` | ML-DSA (FIPS 204, RFC 9964) | ID Tokens, UserInfo, SETs | `AKP`, `alg` `ML-DSA-44`; pure, empty context |
+| `ML-DSA-65` | ML-DSA (FIPS 204, RFC 9964) | ID Tokens, UserInfo, SETs | `AKP`, `alg` `ML-DSA-65`; pure, empty context |
+| `ML-DSA-87` | ML-DSA (FIPS 204, RFC 9964) | ID Tokens, UserInfo, SETs | `AKP`, `alg` `ML-DSA-87`; pure, empty context |
+| `SLH-DSA-SHA2-128s` | SLH-DSA (FIPS 205) | ID Tokens, UserInfo, SETs | `AKP`, `alg` `SLH-DSA-SHA2-128s`; pure, empty context |
+| `SLH-DSA-SHAKE-128s` | SLH-DSA (FIPS 205) | ID Tokens, UserInfo, SETs | `AKP`, `alg` `SLH-DSA-SHAKE-128s`; pure, empty context |
+| `ML-DSA-44-ES256` | composite ML-DSA-44 + ECDSA P-256 | ID Tokens, UserInfo, SETs | `AKP`; draft -07 and -03 |
+| `ML-DSA-65-ES256` | composite ML-DSA-65 + ECDSA P-256 | ID Tokens, UserInfo, SETs | `AKP`; draft -07 and -03 |
+| `ML-DSA-65-ES384` | composite ML-DSA-65 + ECDSA P-384 | ID Tokens, UserInfo, SETs | `AKP`; draft -07 (and the -03 encoding) |
+| `ML-DSA-87-ES384` | composite ML-DSA-87 + ECDSA P-384 | ID Tokens, UserInfo, SETs | `AKP`; draft -07 and -03 |
+| `ML-DSA-44-Ed25519` | composite ML-DSA-44 + Ed25519 | ID Tokens, UserInfo, SETs | `AKP`; draft -07 and -03 |
+| `ML-DSA-65-Ed25519` | composite ML-DSA-65 + Ed25519 | ID Tokens, UserInfo, SETs | `AKP`; draft -03 name |
+| `ML-DSA-87-Ed448` | composite ML-DSA-87 + Ed448 | ID Tokens, UserInfo, SETs | `AKP`; draft -03 name |
 
-- A key is used only for the algorithms it fits: an `EC` key on another curve, an `OKP` key of the other curve, or an `AKP` key whose `alg` is missing or names another algorithm is never tried.
-- ML-DSA and SLH-DSA are the pure variants with an empty context. A composite verifies only when both halves do: ML-DSA over `M' = "CompositeAlgorithmSignatures2025" || Label || 0x00 || PH(M)` with the Label as its context, and the traditional algorithm over `M'`. For the ECDSA composites both encodings are accepted, told apart by length: the -07 form (`0x04 || x || y` key, DER signature) and the -03 form (`x || y`, `r || s`).
-- `at_hash` uses the hash of the ID token's `alg`, from an explicit table (iya-sts's, where no specification names one): SHA-256 for `*256`, `ES256K`, `ML-DSA-44`, the SLH-DSA sets, `ML-DSA-44-ES256` and `ML-DSA-65-ES256`; SHA-384 for `*384`, `ML-DSA-65`, `ML-DSA-65-ES384` and `ML-DSA-87-ES384`; SHA-512 for `*512`, `EdDSA` (both curves), `Ed25519`, `ML-DSA-87`, `ML-DSA-44-Ed25519` and `ML-DSA-65-Ed25519`; SHAKE256 with 114 octets of output for `ML-DSA-87-Ed448`.
-- Every algorithm is checked by the unit suite against the signature interop vectors made by iya-sts's signer (`Tests/OIDCCAEPClientTests/Fixtures/sig-interop-vectors`), valid and tampered, through the SET receiver and the signed UserInfo response.
+- **Composites** (draft-ietf-jose-pq-composite-sigs): the -07 and -03 encodings are both accepted. The -07 form is a `0x04 || x || y` key with a DER signature; the -03 form is `x || y` with `r || s`. Both halves must verify: the ML-DSA half over `M' = "CompositeAlgorithmSignatures2025" || Label || 0x00 || PH(M)`, with the Label as its context, and the traditional half over `M'`. `ML-DSA-65-Ed25519` and `ML-DSA-87-Ed448` are -03 names that -07 dropped. Only `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` are registered names (RFC 9964). The SLH-DSA and composite names are draft names.
+- **Keys** are chosen by `kid` and must fit the algorithm: the `EC` curve, the `OKP` `crv`, and the `AKP` `alg` (required, RFC 9964 §3). An RSA key under 2048 bits is refused.
+- **Refused**: `none`, and `HS256` / `HS384` / `HS512` (a public client has no secret). Neither is on any list.
+- **`at_hash`** is computed with the hash for the ID Token's `alg`:
 
-CryptoKit has no ES256K, Ed448, SLH-DSA or ML-DSA-44, and its ML-DSA-65 and -87 need macOS 26, so these come from C libraries vendored in the `COIDCCAEPCrypto` target and compiled with the package on macOS 13 and later and on Linux. They are verification only; see `Sources/COIDCCAEPCrypto/VENDORED.txt` for versions and licences (MIT, Apache-2.0, ISC).
+  | `alg` | Hash |
+  |---|---|
+  | `RS256`, `PS256`, `ES256`, `ES256K` | SHA-256 |
+  | `RS384`, `PS384`, `ES384` | SHA-384 |
+  | `RS512`, `PS512`, `ES512` | SHA-512 |
+  | `EdDSA` (Ed25519 and Ed448), `Ed25519` | SHA-512 |
+  | `ML-DSA-44` | SHA-256 |
+  | `ML-DSA-65` | SHA-384 |
+  | `ML-DSA-87` | SHA-512 |
+  | `SLH-DSA-SHA2-128s`, `SLH-DSA-SHAKE-128s` | SHA-256 |
+  | `ML-DSA-44-ES256`, `ML-DSA-65-ES256` | SHA-256 |
+  | `ML-DSA-65-ES384`, `ML-DSA-87-ES384` | SHA-384 |
+  | `ML-DSA-44-Ed25519`, `ML-DSA-65-Ed25519` | SHA-512 |
+  | `ML-DSA-87-Ed448` | SHAKE256, 114-octet output |
+  | any other | SHA-256 |
+
+- **Runtime**: macOS 13 or later, or Linux, with Swift 5.9 or later. Every algorithm works on every supported platform.
+  - RSA, P-256/384/521 and Ed25519 use [swift-crypto](https://github.com/apple/swift-crypto) 3.8 up to 6.0 (Apache-2.0), which is CryptoKit on Apple platforms.
+  - CryptoKit's ML-DSA needs macOS 26 and has only ML-DSA-65 and ML-DSA-87. It has no SLH-DSA, Ed448 or secp256k1.
+  - Those algorithms come from C code vendored in the `COIDCCAEPCrypto` target and compiled with the package:
+    - [mldsa-native](https://github.com/pq-code-package/mldsa-native) v2.1.0 (Apache-2.0 OR ISC OR MIT)
+    - [slhdsa-c](https://github.com/pq-code-package/slhdsa-c) at commit 4d41884 (Apache-2.0 OR ISC OR MIT)
+    - [libsecp256k1](https://github.com/bitcoin-core/secp256k1) v0.8.0 (MIT)
+    - OpenSSL 3.5.10's curve448 (Apache-2.0)
+
+  Versions and how each is built are in [`Sources/COIDCCAEPCrypto/VENDORED.txt`](https://github.com/rcbj/swift-oidc-caep-native-app/blob/develop/Sources/COIDCCAEPCrypto/VENDORED.txt).
+- **Interop**: every algorithm is tested against vectors produced by iya-sts's own signer, valid and tampered. The vectors are in [`Tests/OIDCCAEPClientTests/Fixtures/sig-interop-vectors`](https://github.com/rcbj/swift-oidc-caep-native-app/tree/develop/Tests/OIDCCAEPClientTests/Fixtures/sig-interop-vectors), and each one goes through the SET receiver and the signed UserInfo response. `SignatureVectorTests.testEveryAllowListedAlgorithmHasAPassingVector` fails if an allowed algorithm has no vector that verifies.
 
 ## Security features
 
@@ -310,7 +351,7 @@ These are the `OIDCClientOptions`:
 | `par` | `.auto` |
 | `dpop` | `nil` (off); `DPoPOptions(keyStore:alg:key:)`, whose `keyStore` defaults to `MemoryKeyStore()` |
 | `requireDPoP` | `nil`: true when `dpop` is set |
-| `userinfoSignedResponseAlg` | `nil`: any asymmetric algorithm |
+| `userinfoSignedResponseAlg` | `nil`: any algorithm under [Signature algorithms](#signature-algorithms) |
 | `transactionStore` | `MemoryTransactionStore()` |
 | `transactionTTL` | 600 s |
 | `maxIDTokenAge` | 600 s (0: no limit) |
