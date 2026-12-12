@@ -80,7 +80,7 @@ let package = Package(
 )
 ```
 
-`from: "0.1.0"` accepts every later version below 1.0.0. While the version is 0.x, a new minor version may change the API; use `.upToNextMinor(from: "0.1.0")` to stay on 0.1. The package needs macOS 13 or later and Swift 5.9 or later. Its only dependency is [swift-crypto](https://github.com/apple/swift-crypto), which is CryptoKit on Apple platforms.
+`from: "0.1.0"` accepts every later version below 1.0.0. While the version is 0.x, a new minor version may change the API; use `.upToNextMinor(from: "0.1.0")` to stay on 0.1. The package needs macOS 13 or later and Swift 5.9 or later. Its only package dependency is [swift-crypto](https://github.com/apple/swift-crypto), which is CryptoKit on Apple platforms. The signature algorithms CryptoKit lacks (ES256K, Ed448, ML-DSA, SLH-DSA and the composite ML-DSA algorithms) come from C code vendored in the package and compiled with it; see the reference's *Signature algorithms*.
 
 ## 3. Register the app at the identity provider
 
@@ -552,7 +552,7 @@ Pass `onEventReceived: nil` to turn it off. If it throws, `onError` gets the err
 
 Every event (a signed SET) is refused unless all of these hold:
 
-- **The signature** verifies against the transmitter's keys, uses an asymmetric algorithm, and has `typ: secevent+jwt`.
+- **The signature** verifies against the transmitter's keys, uses one of the [signature algorithms](reference.md#signature-algorithms) (no HS*), and has `typ: secevent+jwt`.
 - **`iss`** is the transmitter.
 - **`aud`** is your stream's.
 - **`iat`** isn't in the future. There's no age limit by default, so events queued while nobody was polling are still acted on when the receiver catches up.

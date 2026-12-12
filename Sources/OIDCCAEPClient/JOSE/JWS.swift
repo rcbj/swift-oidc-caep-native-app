@@ -7,7 +7,17 @@ import Foundation
 
 /// Asymmetric JWS algorithms this library can verify. A public client has no secret, so HS* (MACed with a
 /// client secret) is not among them.
-public let asymmetricJWSAlgorithms: [String] = ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA", "Ed25519"]
+///
+/// `EdDSA` (RFC 8037) verifies Ed25519 and Ed448 keys: the key's `crv` decides. `Ed25519` is the RFC 9864
+/// fully specified name, Ed25519 keys only. The post-quantum algorithms use AKP keys (RFC 9964): ML-DSA
+/// (FIPS 204), SLH-DSA (FIPS 205) and the composite ML-DSA algorithms of draft-ietf-jose-pq-composite-sigs
+/// (-07, plus ML-DSA-65-Ed25519 and ML-DSA-87-Ed448 from -03; both ECDSA encodings are accepted).
+public let asymmetricJWSAlgorithms: [String] = [
+    "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "ES256K", "EdDSA", "Ed25519",
+    "ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "SLH-DSA-SHA2-128s", "SLH-DSA-SHAKE-128s",
+    "ML-DSA-44-ES256", "ML-DSA-65-ES256", "ML-DSA-65-ES384", "ML-DSA-87-ES384",
+    "ML-DSA-44-Ed25519", "ML-DSA-65-Ed25519", "ML-DSA-87-Ed448",
+]
 
 /// ID token algorithms this library can verify.
 public let supportedIDTokenAlgorithms: [String] = asymmetricJWSAlgorithms
@@ -88,6 +98,12 @@ enum VerificationKey {
     case p384(P384.Signing.PublicKey)
     case p521(P521.Signing.PublicKey)
     case ed25519(Curve25519.Signing.PublicKey)
+    /// Ed448, the 57-octet RFC 8032 public key.
+    case ed448(Data)
+    /// secp256k1, the point as x || y.
+    case secp256k1(Data)
+    /// An AKP key (RFC 9964), bound to the one algorithm it names.
+    case akp(alg: String, pub: Data)
 
     init(jwk: JSONObject) throws {
         func bytes(_ name: String) throws -> Data {
@@ -107,14 +123,33 @@ enum VerificationKey {
                 case "P-256": self = .p256(try P256.Signing.PublicKey(rawRepresentation: raw))
                 case "P-384": self = .p384(try P384.Signing.PublicKey(rawRepresentation: raw))
                 case "P-521": self = .p521(try P521.Signing.PublicKey(rawRepresentation: raw))
+                case "secp256k1":
+                    guard x.count == 32, y.count == 32 else { throw JOSEError.invalid("Invalid EC public key") }
+                    self = .secp256k1(raw)
                 default: throw JOSEError.notSupported("Unsupported EC curve \(jwk.string("crv") ?? "(none)")")
                 }
             } catch let e as JOSEError { throw e } catch { throw JOSEError.invalid("Invalid EC public key") }
         case "OKP":
-            guard jwk.string("crv") == "Ed25519" else { throw JOSEError.notSupported("Unsupported OKP curve \(jwk.string("crv") ?? "(none)")") }
-            do { self = .ed25519(try Curve25519.Signing.PublicKey(rawRepresentation: try bytes("x"))) } catch let e as JOSEError { throw e } catch {
-                throw JOSEError.invalid("Invalid Ed25519 public key")
+            switch jwk.string("crv") {
+            case "Ed25519":
+                do { self = .ed25519(try Curve25519.Signing.PublicKey(rawRepresentation: try bytes("x"))) } catch let e as JOSEError { throw e } catch {
+                    throw JOSEError.invalid("Invalid Ed25519 public key")
+                }
+            case "Ed448":
+                let x = try bytes("x")
+                guard x.count == 57 else { throw JOSEError.invalid("Invalid Ed448 public key") }
+                self = .ed448(x)
+            default:
+                throw JOSEError.notSupported("Unsupported OKP curve \(jwk.string("crv") ?? "(none)")")
             }
+        case "AKP":
+            // RFC 9964 §3: `alg` is required and the key is used with that algorithm only.
+            guard let alg = jwk.string("alg"), akpAlgorithms.contains(alg) else {
+                throw JOSEError.notSupported("Unsupported AKP algorithm \(jwk.string("alg") ?? "(none)")")
+            }
+            let pub = try bytes("pub")
+            guard isAKPPublicKeyLength(pub.count, for: alg) else { throw JOSEError.invalid("Invalid \(alg) public key") }
+            self = .akp(alg: alg, pub: pub)
         default:
             throw JOSEError.notSupported("Unsupported key type \(jwk.string("kty") ?? "(none)")")
         }
@@ -138,8 +173,14 @@ enum VerificationKey {
         case (.p521(let key), "ES512"):
             guard signature.count == 132, let sig = try? P521.Signing.ECDSASignature(rawRepresentation: signature) else { return false }
             return key.isValidSignature(sig, for: SHA512.hash(data: input))
+        case (.secp256k1(let key), "ES256K"):
+            return es256kVerify(publicKey: key, message: input, signature: signature)
         case (.ed25519(let key), "EdDSA"), (.ed25519(let key), "Ed25519"):
-            return key.isValidSignature(signature, for: input)
+            return signature.count == 64 && key.isValidSignature(signature, for: input)
+        case (.ed448(let key), "EdDSA"):
+            return ed448Verify(publicKey: key, message: input, signature: signature)
+        case (.akp(let keyAlg, let pub), _) where keyAlg == alg:
+            return verifyAKP(alg: alg, publicKey: pub, message: input, signature: signature)
         default:
             return false
         }
@@ -161,7 +202,11 @@ func jwk(_ jwk: JSONObject, isUsableFor alg: String) -> Bool {
     case "ES256": return kty == "EC" && crv == "P-256"
     case "ES384": return kty == "EC" && crv == "P-384"
     case "ES512": return kty == "EC" && crv == "P-521"
-    case "EdDSA", "Ed25519": return kty == "OKP" && crv == "Ed25519"
+    case "ES256K": return kty == "EC" && crv == "secp256k1"
+    case "EdDSA": return kty == "OKP" && (crv == "Ed25519" || crv == "Ed448")
+    case "Ed25519": return kty == "OKP" && crv == "Ed25519"
+    // An AKP key must name its algorithm (RFC 9964 §3).
+    case _ where akpAlgorithms.contains(alg): return kty == "AKP" && jwk.string("alg") == alg
     default: return false
     }
 }
@@ -173,6 +218,7 @@ public func jwkThumbprint(_ jwk: JSONObject) -> String {
     case "EC": members = ["crv", "kty", "x", "y"]
     case "RSA": members = ["e", "kty", "n"]
     case "OKP": members = ["crv", "kty", "x"]
+    case "AKP": members = ["alg", "kty", "pub"]   // RFC 9964 §5
     default: members = []
     }
     let json = "{" + members.map { "\"\($0)\":\"\(jwk.string($0) ?? "")\"" }.joined(separator: ",") + "}"

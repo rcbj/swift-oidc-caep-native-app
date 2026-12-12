@@ -10,16 +10,21 @@ Documentation: <https://rcbj.github.io/swift-oidc-caep-native-app/>. The license
 
 | Path | What it is |
 |---|---|
-| `Package.swift` | This package only. Product `OIDCCAEPClient`. Depends on apple/swift-crypto `3.8.0` ..< `5.0.0`. |
-| `Sources/OIDCCAEPClient` | The library. `Core/` (errors, HTTP, JSON), `JOSE/`, `OIDC/` (client, discovery, DPoP, the plist configuration, `WebAuthenticator`), `Tokens/` (`TokenSet`, stores, `TokenManager`, `AccountManager`), `CAEP/`, `Platform/` (Keychain and the system browser, compiled where Apple frameworks exist). |
+| `Package.swift` | This package only. Product `OIDCCAEPClient`. Depends on apple/swift-crypto `3.8.0` ..< `6.0.0`, and on the package's own C target `COIDCCAEPCrypto`. |
+| `Sources/COIDCCAEPCrypto` | Verification for the JWS algorithms CryptoKit lacks on macOS 13 / Linux (ES256K, Ed448, ML-DSA, SLH-DSA): vendored mldsa-native, slhdsa-c, libsecp256k1 and OpenSSL's curve448 under `vendor/` (never edit them; refresh with `scripts/vendor-c-crypto.sh`, pins and licences in `VENDORED.txt`), plus this repository's glue (`oidccaep_*.c`, `include/`, `config/`, `shim/`). |
+| `Sources/OIDCCAEPClient` | The library. `Core/` (errors, HTTP, JSON), `JOSE/` (`JWS.swift`; `PostQuantum.swift` for AKP keys, composites, Ed448 and ES256K), `OIDC/` (client, discovery, DPoP, the plist configuration, `WebAuthenticator`), `Tokens/` (`TokenSet`, stores, `TokenManager`, `AccountManager`), `CAEP/`, `Platform/` (Keychain and the system browser, compiled where Apple frameworks exist). |
 | `Sources/OIDCCAEPClient/OIDCCAEPClient.docc` | The DocC catalog. |
-| `Tests/OIDCCAEPClientTests` | XCTest against `StubOP`, an in-memory provider and SSF transmitter. |
+| `Tests/OIDCCAEPClientTests` | XCTest against `StubOP`, an in-memory provider and SSF transmitter. `SignatureVectorTests` runs the iya-sts signature interop vectors in `Fixtures/sig-interop-vectors` (data only) through the SET receiver and signed UserInfo. |
 | `Demo` | A second package. SwiftUI on macOS, GTK 4 on Linux. `swift run CAEPDemo`. |
 | `install` | The Linux AppImage (`install/appimage.sh`, or `install/appimage-docker.sh` without Swift installed). |
 | `scripts/register-iya-sts-client.mjs` | Registers the public client on iya-sts. The Node `redirects.mjs` port recipe from the other libraries does not apply here. |
 | `scripts/live_iya_sts.py` | The live test's driver: a fresh iya-sts, the registration, and `LiveIyaSTSTests` in the Swift container. |
 | `Documentation` | The integration guide and the API reference. |
 | `docs` | The GitHub Pages site. |
+
+## Signature algorithms
+
+The "Signature algorithms" section (root `README.md`, `docs/index.md` and `Documentation/reference.md`, kept identical) names every JWS algorithm the library verifies, the `at_hash` table and what provides each algorithm. Keep it in step with `asymmetricJWSAlgorithms` (`Sources/OIDCCAEPClient/JOSE/JWS.swift`) and `tokenHashFunctions` (`OIDC/OIDCClient.swift`). `Tests/OIDCCAEPClientTests/SignatureVectorTests.swift` holds it: it runs the iya-sts interop vectors and fails if an allow-listed algorithm has no passing vector.
 
 ## Usage
 
