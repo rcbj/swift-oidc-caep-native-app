@@ -695,10 +695,11 @@ public final class OIDCClient: Sendable {
         }
 
         let claims: JSONObject
+        let signingKey: JSONObject
         do {
-            claims = try await verifyJWT(idToken, keys: jwks, options: JWTVerifyOptions(
+            (_, claims, signingKey) = try await verifyJWT(idToken, keys: jwks, options: JWTVerifyOptions(
                 algorithms: [expectedAlg], issuer: metadata.issuer, audience: [options.clientID], clockTolerance: options.clockTolerance,
-                maxTokenAge: options.maxIDTokenAge > 0 ? options.maxIDTokenAge : nil, requiredClaims: ["iss", "sub", "aud", "exp", "iat"], now: now)).claims
+                maxTokenAge: options.maxIDTokenAge > 0 ? options.maxIDTokenAge : nil, requiredClaims: ["iss", "sub", "aud", "exp", "iat"], now: now))
         } catch let e as JOSEError {
             throw OIDCError.validation("ID token validation failed: \(e)", code: "invalid_id_token")
         }
@@ -722,7 +723,7 @@ public final class OIDCClient: Sendable {
                 throw OIDCError.validation("ID token acr \"\(claims.string("acr") ?? "(none)")\" is not one of the requested acr_values (\(acrValues))", code: "acr_mismatch")
             }
         }
-        if let accessToken, let atHash = claims["at_hash"], atHash.stringValue != tokenHash(accessToken, alg: expectedAlg) {
+        if let accessToken, let atHash = claims["at_hash"], atHash.stringValue != tokenHash(accessToken, alg: expectedAlg, crv: signingKey.string("crv")) {
             throw OIDCError.validation("ID token at_hash does not match access token", code: "invalid_id_token")
         }
         if let previous = previousClaims {
@@ -795,11 +796,26 @@ public final class OIDCClient: Sendable {
     }
 }
 
-/// at_hash: left-most half of the hash of the ASCII value, base64url encoded (OIDC Core §3.1.3.6).
-func tokenHash(_ value: String, alg: String) -> String {
+/// at_hash: left-most half of the hash of the ASCII value, base64url encoded (OIDC Core §3.1.3.6). The hash
+/// is the one of the ID Token's `alg`. Where no specification names one, the hash of the same security
+/// level, as iya-sts documents: SHA-512 for Ed25519, SHAKE256 with 114 octets of output for Ed448 (`crv` is
+/// the verifying key's), SHA-256/384/512 for ML-DSA-44/65/87, SHA-256 for SLH-DSA-*-128s, and a composite's
+/// traditional half.
+func tokenHash(_ value: String, alg: String, crv: String? = nil) -> String {
     let data = Data(value.utf8)
+    let hash: String
+    switch alg {
+    case "EdDSA": hash = crv == "Ed448" ? "SHAKE256" : "512"
+    case "Ed25519", "ML-DSA-87", "ML-DSA-44-Ed25519", "ML-DSA-65-Ed25519": hash = "512"
+    case "ML-DSA-87-Ed448": hash = "SHAKE256"
+    case "ML-DSA-65": hash = "384"
+    case "ML-DSA-44", "ES256K": hash = "256"
+    case _ where alg.hasPrefix("SLH-DSA-"): hash = "256"
+    default: hash = String(alg.suffix(3))
+    }
     let digest: Data
-    switch alg == "EdDSA" || alg == "Ed25519" ? "512" : String(alg.suffix(3)) {
+    switch hash {
+    case "SHAKE256": digest = shake256(data, length: 114)
     case "384": digest = Data(SHA384.hash(data: data))
     case "512": digest = Data(SHA512.hash(data: data))
     default: digest = Data(SHA256.hash(data: data))

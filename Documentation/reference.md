@@ -30,6 +30,29 @@ In Xcode: **File → Add Package Dependencies…**, the same URL, and the **OIDC
 
 **Versions** are semantic-version tags. `from: "0.1.0"` takes every later version below 1.0.0; while the version is 0.x a minor version may change the API, so `.upToNextMinor(from: "0.1.0")` stays on 0.1. For a reproducible build, commit `Package.resolved`.
 
+## Signature algorithms
+
+ID tokens, signed UserInfo responses and Security Event Tokens are verified with the asymmetric JWS algorithms in `asymmetricJWSAlgorithms` (`supportedIDTokenAlgorithms` is the same list). A public client has no secret, so `HS256`, `HS384` and `HS512` are refused.
+
+| `alg` | Key (JWK) | Implementation |
+|---|---|---|
+| `RS256` `RS384` `RS512` `PS256` `PS384` `PS512` | `RSA`, 2048 bits or more | swift-crypto (`_CryptoExtras`) |
+| `ES256` `ES384` `ES512` | `EC` `P-256` / `P-384` / `P-521` | swift-crypto |
+| `ES256K` (RFC 8812) | `EC` `secp256k1` | libsecp256k1 (vendored); a high-s signature is accepted |
+| `EdDSA` (RFC 8037) | `OKP` `Ed25519` or `Ed448`: the key's `crv` decides | swift-crypto (Ed25519), OpenSSL's curve448 code (Ed448, vendored) |
+| `Ed25519` (RFC 9864) | `OKP` `Ed25519` only | swift-crypto |
+| `ML-DSA-44` `ML-DSA-65` `ML-DSA-87` (FIPS 204, RFC 9964) | `AKP` with that `alg` | mldsa-native (vendored) |
+| `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s` (FIPS 205) | `AKP` with that `alg` | slhdsa-c (vendored) |
+| `ML-DSA-44-ES256` `ML-DSA-65-ES256` `ML-DSA-65-ES384` `ML-DSA-87-ES384` `ML-DSA-44-Ed25519` (draft-ietf-jose-pq-composite-sigs-07) | `AKP` with that `alg` | the two above together |
+| `ML-DSA-65-Ed25519` `ML-DSA-87-Ed448` (draft -03, dropped by -07) | `AKP` with that `alg` | the two above together |
+
+- A key is used only for the algorithms it fits: an `EC` key on another curve, an `OKP` key of the other curve, or an `AKP` key whose `alg` is missing or names another algorithm is never tried.
+- ML-DSA and SLH-DSA are the pure variants with an empty context. A composite verifies only when both halves do: ML-DSA over `M' = "CompositeAlgorithmSignatures2025" || Label || 0x00 || PH(M)` with the Label as its context, and the traditional algorithm over `M'`. For the ECDSA composites both encodings are accepted, told apart by length: the -07 form (`0x04 || x || y` key, DER signature) and the -03 form (`x || y`, `r || s`).
+- `at_hash` uses the hash of the ID token's `alg`. Where no specification names one, it uses the hash iya-sts documents: SHA-512 for Ed25519, SHAKE256 with 114 octets of output for Ed448, SHA-256/384/512 for ML-DSA-44/65/87, SHA-256 for SLH-DSA, and the traditional half's hash for a composite.
+- Every algorithm is checked by the unit suite against the signature interop vectors made by iya-sts's signer (`Tests/OIDCCAEPClientTests/Fixtures/sig-interop-vectors`), valid and tampered, through the SET receiver and the signed UserInfo response.
+
+CryptoKit has no ES256K, Ed448, SLH-DSA or ML-DSA-44, and its ML-DSA-65 and -87 need macOS 26, so these come from C libraries vendored in the `COIDCCAEPCrypto` target and compiled with the package on macOS 13 and later and on Linux. They are verification only; see `Sources/COIDCCAEPCrypto/VENDORED.txt` for versions and licences (MIT, Apache-2.0, ISC).
+
 ## Security features
 
 These follow RFC 9700 (the OAuth 2.0 Security Best Current Practice), RFC 8252 (OAuth 2.0 for Native Apps) and OpenID Connect Core.
@@ -52,7 +75,7 @@ These follow RFC 9700 (the OAuth 2.0 Security Best Current Practice), RFC 8252 (
 | **Refresh tokens** | Rotation is handled. Concurrent refreshes of one key are merged into one request, so rotation stays safe. With DPoP, refresh tokens are sender-constrained, as RFC 9700 §2.2.2 recommends for public clients. A refreshed ID token must keep the original `iss`, `sub`, `aud` and `azp` (OIDC Core §12.2). A deletion waits for a refresh in flight, so revoked tokens are never written back. |
 | **Logout** | RP-Initiated Logout with its own single-use, expiring `state`, checked on return (`completeEndSession`, or `endSession(using:request:)` in the browser). `TokenManager.delete(_:revoke: true)` and `AccountManager.signOut` revoke the tokens (RFC 7009); `createEndSessionRequest` alone does not. |
 | **Token storage** | Tokens are cached in the platform's secure storage when it has one, otherwise in memory: `defaultTokenStore()` is `KeychainTokenStore` on Apple platforms (the login keychain by default; with `useDataProtectionKeychain`, the data protection keychain and `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`), and `MemoryTokenStore` elsewhere. A token set's `claims` come only from a validated ID token; a stored record without them is never filled in by decoding the ID token. `AccountManager` logs a warning when tokens go to persistent storage without DPoP. |
-| **UserInfo** | The response `sub` must equal the ID token's: `expectedSub`, or by default the token set's ID token `sub` (OIDC Core §5.3.2). A signed UserInfo response is verified with an asymmetric algorithm (`userinfoSignedResponseAlg` pins one). |
+| **UserInfo** | The response `sub` must equal the ID token's: `expectedSub`, or by default the token set's ID token `sub` (OIDC Core §5.3.2). A signed UserInfo response is verified with an asymmetric algorithm (`userinfoSignedResponseAlg` pins one; see [Signature algorithms](#signature-algorithms)). |
 
 **Not included:**
 
@@ -237,7 +260,7 @@ Every handler receives a `SecurityEvent`: `type`, `name`, `payload`, `subject`, 
 
 **SET validation.** Every SET must meet all of the following, or it is rejected:
 
-- It is a compact JWS with `typ` `secevent+jwt` (`requireTyp`), signed with an asymmetric algorithm.
+- It is a compact JWS with `typ` `secevent+jwt` (`requireTyp`), signed with one of the asymmetric algorithms under [Signature algorithms](#signature-algorithms).
 - Its signature verifies against the transmitter's JWKS.
 - `iss` matches the transmitter.
 - `aud` matches the stream's `aud` (or the `audience` option). If neither exists, the check fails closed.
@@ -395,8 +418,8 @@ swift test                                                                  # on
 docker run --rm -v "$PWD":/pkg -w /pkg swift:6.1-noble swift test           # on Linux
 ```
 
-The tests run against a strict in-memory OpenID Provider and SSF transmitter, injected as the library's `HTTPTransport`.
+The tests run against a strict in-memory OpenID Provider and SSF transmitter, injected as the library's `HTTPTransport`. `SignatureVectorTests` runs every JWS signature iya-sts can make, from the interop vectors in `Tests/OIDCCAEPClientTests/Fixtures/sig-interop-vectors`, through the SET receiver and the signed UserInfo response, and fails if an algorithm on the allow-list has no vector that verifies.
 
 ## License
 
-MIT © 2026 Iya CyberSecurity Solutions, LLC.
+MIT © 2026 Iya CyberSecurity Solutions, LLC. The vendored C code in `Sources/COIDCCAEPCrypto/vendor` keeps its own licences: mldsa-native and slhdsa-c (Apache-2.0 OR ISC OR MIT), libsecp256k1 (MIT), OpenSSL's curve448 (Apache-2.0).

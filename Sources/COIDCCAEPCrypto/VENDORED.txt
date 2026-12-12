@@ -1,0 +1,31 @@
+COIDCCAEPCrypto: vendored C code
+================================
+
+Signature verification CryptoKit / swift-crypto does not provide on every platform this
+package supports (macOS 13+, Linux): ML-DSA-44/65/87 (CryptoKit has only ML-DSA-65/87, from
+macOS 26), SLH-DSA, Ed448 and ECDSA on secp256k1. Verification only.
+
+vendor/ is a copy of upstream files, unmodified. Refresh it with scripts/vendor-c-crypto.sh
+(the pins below are in that script); do not edit it by hand. Everything outside vendor/
+(oidccaep_*.c, include/, config/, shim/) is this repository's code, MIT.
+
+| Directory              | Upstream                                  | Version                                    | Licence                         |
+|------------------------|-------------------------------------------|--------------------------------------------|---------------------------------|
+| vendor/mldsa-native    | github.com/pq-code-package/mldsa-native   | v2.1.0 (c9999d77599a9f0f0281ad745ad59a83f177b22c) | Apache-2.0 OR ISC OR MIT  |
+| vendor/slhdsa-c        | github.com/pq-code-package/slhdsa-c       | 4d41884ab277ad7511fdc54123744a565b79b9a1 (no releases yet) | Apache-2.0 OR ISC OR MIT |
+| vendor/secp256k1       | github.com/bitcoin-core/secp256k1         | v0.8.0 (6e2c8bc4ecdc6e71dbe7a368f360d8d453ce435d) | MIT                       |
+| vendor/openssl         | github.com/openssl/openssl (crypto/ec/curve448, include/internal/{constant_time,numbers}.h) | openssl-3.5.10 (938b2b47eb2a7c2d12fd0f23aa14b560249883ca) | Apache-2.0 |
+
+Each directory carries its project's licence file (LICENSE, COPYING, LICENSE.txt).
+
+How each is built
+- mldsa-native: oidccaep_mldsa.c includes mldsa_native.c three times (its "monolithic
+  multi-level" build) with config/oidccaep_mldsa_config.h: verify API only, portable C
+  back end, public symbols prefixed oidccaep_mldsa44/65/87_.
+- slhdsa-c: its .c files compiled as they are; oidccaep_slhdsa.c calls slh_verify and its
+  SHAKE256 (also used for Ed448 and the ML-DSA-87-Ed448 composite pre-hash).
+- libsecp256k1: secp256k1.c and the precomputed tables compiled as they are, default
+  settings; oidccaep_secp256k1.c uses the static context (verification needs no randomness).
+- OpenSSL curve448: the field, scalar and point code compiled as it is, against the small
+  stand-ins for OpenSSL headers in shim/. eddsa.c (which hashes through OpenSSL's EVP) is not
+  vendored; oidccaep_ed448.c is the RFC 8032 section 5.2.7 verification over those functions.

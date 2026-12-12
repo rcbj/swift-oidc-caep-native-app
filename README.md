@@ -7,6 +7,7 @@ An OpenID Connect client library for **native macOS apps** written in Swift, and
 | Path | |
 |---|---|
 | [`Sources/OIDCCAEPClient`](Sources/OIDCCAEPClient) | The library: the `OIDCCAEPClient` product of this Swift package. |
+| [`Sources/COIDCCAEPCrypto`](Sources/COIDCCAEPCrypto) | Vendored C verification for the signature algorithms CryptoKit lacks (ES256K, Ed448, ML-DSA, SLH-DSA); see its `VENDORED.txt`. |
 | [`Demo`](Demo) | The demo app, a package of its own that depends on the library as any app would: SwiftUI on macOS, GTK 4 on Linux. |
 | [`install`](install) | The Linux AppImage build (`install/appimage.sh`, or `install/appimage-docker.sh` without Swift installed). |
 | [`Documentation`](Documentation) | The integration guide and the API reference. |
@@ -41,6 +42,8 @@ let accounts = try await AccountManager(client: client).restore()  // tokens cac
 try await accounts.signIn(using: SystemWebAuthenticator())         // the system browser (RFC 8252)
 let tokens = try await accounts.getTokenSet()                      // refreshed when due
 ```
+
+ID tokens, signed UserInfo and Security Event Tokens may be signed with RS256/384/512, PS256/384/512, ES256/384/512, ES256K, EdDSA (Ed25519 and Ed448), Ed25519, ML-DSA-44/65/87, SLH-DSA-SHA2-128s, SLH-DSA-SHAKE-128s and the composite ML-DSA algorithms (ML-DSA-44-ES256, ML-DSA-65-ES256, ML-DSA-65-ES384, ML-DSA-87-ES384, ML-DSA-44-Ed25519, ML-DSA-65-Ed25519, ML-DSA-87-Ed448). As a public client it verifies no HS* algorithm. See [Signature algorithms](Documentation/reference.md#signature-algorithms).
 
 See [Building a native macOS app](Documentation/native-app-guide.md) for the walkthrough and the [API reference](Documentation/reference.md) for every option.
 

@@ -18,9 +18,28 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-crypto.git", "3.8.0"..<"6.0.0"),
     ],
     targets: [
+        // Signature algorithms CryptoKit / swift-crypto do not offer on macOS 13 and Linux: ML-DSA,
+        // SLH-DSA, Ed448 and secp256k1, from vendored C libraries (see its VENDORED.txt). Verification only.
+        .target(
+            name: "COIDCCAEPCrypto",
+            exclude: [
+                "VENDORED.txt",
+                // Compiled through oidccaep_mldsa.c, which builds all three parameter sets in one unit.
+                "vendor/mldsa-native",
+                "vendor/slhdsa-c/LICENSE",
+                "vendor/secp256k1/COPYING",
+                "vendor/openssl/LICENSE.txt",
+            ],
+            cSettings: [
+                .headerSearchPath("config"),
+                .headerSearchPath("shim"),
+                .headerSearchPath("vendor/openssl/include"),
+            ]
+        ),
         .target(
             name: "OIDCCAEPClient",
             dependencies: [
+                "COIDCCAEPCrypto",
                 .product(name: "Crypto", package: "swift-crypto"),
                 .product(name: "_CryptoExtras", package: "swift-crypto"),
             ]
@@ -31,7 +50,9 @@ let package = Package(
                 "OIDCCAEPClient",
                 .product(name: "Crypto", package: "swift-crypto"),
                 .product(name: "_CryptoExtras", package: "swift-crypto"),
-            ]
+            ],
+            // The signature interop vectors, read from disk by SignatureVectorTests.
+            exclude: ["Fixtures"]
         ),
     ]
 )
