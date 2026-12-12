@@ -207,24 +207,35 @@ final class SignatureVectorTests: XCTestCase {
         XCTAssertEqual(checked, 11)
     }
 
-    /// at_hash for the algorithms whose hash no specification names follows the hash iya-sts documents.
-    func testTokenHashForTheNewAlgorithms() {
-        let at = "access-token"
+    /// at_hash / c_hash / s_hash: every row of the per-algorithm table (SPEC.md addendum), for a known
+    /// access token. The expected hash is written out here, not read from the library's table.
+    func testTokenHashForEveryAlgorithm() {
+        let at = "jHkWEdUXMU1BwAsC4vtUsZwnNvTIxEl0z9K3vx5KF0Y"
+        let value = Data(at.utf8)
         func half(_ d: Data) -> String { Base64URL.encode(d.prefix(d.count / 2)) }
-        let s256 = half(Data(SHA256.hash(data: Data(at.utf8))))
-        let s384 = half(Data(SHA384.hash(data: Data(at.utf8))))
-        let s512 = half(Data(SHA512.hash(data: Data(at.utf8))))
-        let shake = half(shake256(Data(at.utf8), length: 114))
-        XCTAssertEqual(tokenHash(at, alg: "EdDSA", crv: "Ed25519"), s512)
-        XCTAssertEqual(tokenHash(at, alg: "EdDSA", crv: "Ed448"), shake)
-        XCTAssertEqual(tokenHash(at, alg: "ES256K"), s256)
-        XCTAssertEqual(tokenHash(at, alg: "ML-DSA-44"), s256)
-        XCTAssertEqual(tokenHash(at, alg: "ML-DSA-65"), s384)
-        XCTAssertEqual(tokenHash(at, alg: "ML-DSA-87"), s512)
-        XCTAssertEqual(tokenHash(at, alg: "SLH-DSA-SHAKE-128s"), s256)
-        XCTAssertEqual(tokenHash(at, alg: "ML-DSA-65-ES384"), s384)
-        XCTAssertEqual(tokenHash(at, alg: "ML-DSA-44-Ed25519"), s512)
-        XCTAssertEqual(tokenHash(at, alg: "ML-DSA-87-Ed448"), shake)
+        let sha256 = half(Data(SHA256.hash(data: value)))
+        let sha384 = half(Data(SHA384.hash(data: value)))
+        let sha512 = half(Data(SHA512.hash(data: value)))
+        let shake = half(shake256(value, length: 114))
+        let expected: [(String, String)] = [
+            ("RS256", sha256), ("PS256", sha256), ("ES256", sha256), ("HS256", sha256), ("ES256K", sha256),
+            ("RS384", sha384), ("PS384", sha384), ("ES384", sha384), ("HS384", sha384),
+            ("RS512", sha512), ("PS512", sha512), ("ES512", sha512), ("HS512", sha512),
+            ("EdDSA", sha512), ("Ed25519", sha512),
+            ("ML-DSA-44", sha256), ("ML-DSA-65", sha384), ("ML-DSA-87", sha512),
+            ("SLH-DSA-SHA2-128s", sha256), ("SLH-DSA-SHAKE-128s", sha256),
+            ("ML-DSA-44-ES256", sha256), ("ML-DSA-65-ES256", sha256),
+            ("ML-DSA-65-ES384", sha384), ("ML-DSA-87-ES384", sha384),
+            ("ML-DSA-44-Ed25519", sha512), ("ML-DSA-65-Ed25519", sha512),
+            ("ML-DSA-87-Ed448", shake),
+            ("some-future-alg", sha256),
+        ]
+        for (alg, hash) in expected { XCTAssertEqual(tokenHash(at, alg: alg), hash, alg) }
+        // The SHAKE256 row keeps 57 of 114 octets; the SHA-512 rows 32 of 64.
+        XCTAssertEqual(Base64URL.decode(tokenHash(at, alg: "ML-DSA-87-Ed448"))?.count, 57)
+        XCTAssertEqual(Base64URL.decode(tokenHash(at, alg: "EdDSA"))?.count, 32)
+        // Every algorithm an ID token may use has an explicit row.
+        for alg in supportedIDTokenAlgorithms { XCTAssertNotNil(tokenHashFunctions[alg], alg) }
     }
 
     /// SHAKE256 against the FIPS 202 empty-message value.

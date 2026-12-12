@@ -695,11 +695,10 @@ public final class OIDCClient: Sendable {
         }
 
         let claims: JSONObject
-        let signingKey: JSONObject
         do {
-            (_, claims, signingKey) = try await verifyJWT(idToken, keys: jwks, options: JWTVerifyOptions(
+            claims = try await verifyJWT(idToken, keys: jwks, options: JWTVerifyOptions(
                 algorithms: [expectedAlg], issuer: metadata.issuer, audience: [options.clientID], clockTolerance: options.clockTolerance,
-                maxTokenAge: options.maxIDTokenAge > 0 ? options.maxIDTokenAge : nil, requiredClaims: ["iss", "sub", "aud", "exp", "iat"], now: now))
+                maxTokenAge: options.maxIDTokenAge > 0 ? options.maxIDTokenAge : nil, requiredClaims: ["iss", "sub", "aud", "exp", "iat"], now: now)).claims
         } catch let e as JOSEError {
             throw OIDCError.validation("ID token validation failed: \(e)", code: "invalid_id_token")
         }
@@ -723,7 +722,7 @@ public final class OIDCClient: Sendable {
                 throw OIDCError.validation("ID token acr \"\(claims.string("acr") ?? "(none)")\" is not one of the requested acr_values (\(acrValues))", code: "acr_mismatch")
             }
         }
-        if let accessToken, let atHash = claims["at_hash"], atHash.stringValue != tokenHash(accessToken, alg: expectedAlg, crv: signingKey.string("crv")) {
+        if let accessToken, let atHash = claims["at_hash"], atHash.stringValue != tokenHash(accessToken, alg: expectedAlg) {
             throw OIDCError.validation("ID token at_hash does not match access token", code: "invalid_id_token")
         }
         if let previous = previousClaims {
@@ -796,29 +795,35 @@ public final class OIDCClient: Sendable {
     }
 }
 
-/// at_hash: left-most half of the hash of the ASCII value, base64url encoded (OIDC Core §3.1.3.6). The hash
-/// is the one of the ID Token's `alg`. Where no specification names one, the hash of the same security
-/// level, as iya-sts documents: SHA-512 for Ed25519, SHAKE256 with 114 octets of output for Ed448 (`crv` is
-/// the verifying key's), SHA-256/384/512 for ML-DSA-44/65/87, SHA-256 for SLH-DSA-*-128s, and a composite's
-/// traditional half.
-func tokenHash(_ value: String, alg: String, crv: String? = nil) -> String {
+/// The hash for `at_hash` / `c_hash` / `s_hash` of an ID token signed with each `alg`. OIDC Core §3.1.3.6
+/// names it only for RS/PS/ES/HS; for the rest no specification does, so this is the table iya-sts uses.
+/// EdDSA is SHA-512 on both curves (iya-sts does not switch on the curve). An explicit table: a rule on the
+/// digits in the name gets ML-DSA-65, ML-DSA-87 and the Ed25519 composites wrong.
+enum TokenHashFunction: Equatable { case sha256, sha384, sha512, shake256x114 }
+
+let tokenHashFunctions: [String: TokenHashFunction] = [
+    "RS256": .sha256, "PS256": .sha256, "ES256": .sha256, "HS256": .sha256, "ES256K": .sha256,
+    "RS384": .sha384, "PS384": .sha384, "ES384": .sha384, "HS384": .sha384,
+    "RS512": .sha512, "PS512": .sha512, "ES512": .sha512, "HS512": .sha512,
+    "EdDSA": .sha512, "Ed25519": .sha512,
+    "ML-DSA-44": .sha256, "ML-DSA-65": .sha384, "ML-DSA-87": .sha512,
+    "SLH-DSA-SHA2-128s": .sha256, "SLH-DSA-SHAKE-128s": .sha256,
+    "ML-DSA-44-ES256": .sha256, "ML-DSA-65-ES256": .sha256,
+    "ML-DSA-65-ES384": .sha384, "ML-DSA-87-ES384": .sha384,
+    "ML-DSA-44-Ed25519": .sha512, "ML-DSA-65-Ed25519": .sha512,
+    "ML-DSA-87-Ed448": .shake256x114,
+]
+
+/// at_hash: left-most half of the hash of the ASCII value, base64url encoded (OIDC Core §3.1.3.6), with the
+/// hash from ``tokenHashFunctions`` (SHA-256 for an algorithm not in it).
+func tokenHash(_ value: String, alg: String) -> String {
     let data = Data(value.utf8)
-    let hash: String
-    switch alg {
-    case "EdDSA": hash = crv == "Ed448" ? "SHAKE256" : "512"
-    case "Ed25519", "ML-DSA-87", "ML-DSA-44-Ed25519", "ML-DSA-65-Ed25519": hash = "512"
-    case "ML-DSA-87-Ed448": hash = "SHAKE256"
-    case "ML-DSA-65": hash = "384"
-    case "ML-DSA-44", "ES256K": hash = "256"
-    case _ where alg.hasPrefix("SLH-DSA-"): hash = "256"
-    default: hash = String(alg.suffix(3))
-    }
     let digest: Data
-    switch hash {
-    case "SHAKE256": digest = shake256(data, length: 114)
-    case "384": digest = Data(SHA384.hash(data: data))
-    case "512": digest = Data(SHA512.hash(data: data))
-    default: digest = Data(SHA256.hash(data: data))
+    switch tokenHashFunctions[alg] ?? .sha256 {
+    case .sha256: digest = Data(SHA256.hash(data: data))
+    case .sha384: digest = Data(SHA384.hash(data: data))
+    case .sha512: digest = Data(SHA512.hash(data: data))
+    case .shake256x114: digest = shake256(data, length: 114)
     }
     return Base64URL.encode(digest.prefix(digest.count / 2))
 }

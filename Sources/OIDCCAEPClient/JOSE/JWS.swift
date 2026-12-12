@@ -300,8 +300,8 @@ struct JWTVerifyOptions {
 }
 
 /// Verifies a compact JWS JWT's signature against `keys` and its registered claims, the way `jose`'s
-/// `jwtVerify` does. Returns the protected header, the claims, and the JWK that verified the signature.
-func verifyJWT(_ token: String, keys: RemoteJWKSet, options o: JWTVerifyOptions) async throws -> (header: JSONObject, claims: JSONObject, key: JSONObject) {
+/// `jwtVerify` does. Returns the protected header and the claims.
+func verifyJWT(_ token: String, keys: RemoteJWKSet, options o: JWTVerifyOptions) async throws -> (header: JSONObject, claims: JSONObject) {
     let jws = try CompactJWS(token)
     guard let alg = jws.alg else { throw JOSEError.invalid("JWS header has no alg") }
     guard o.algorithms.contains(alg) else { throw JOSEError.algNotAllowed("\"alg\" (Algorithm) Header Parameter value not allowed") }
@@ -309,16 +309,16 @@ func verifyJWT(_ token: String, keys: RemoteJWKSet, options o: JWTVerifyOptions)
     if jws.header["b64"] != nil { throw JOSEError.notSupported("b64 is not supported") }
 
     let candidates = try await keys.candidates(for: jws.header)
-    var verifiedBy: JSONObject?
+    var verified = false
     for jwk in candidates {
         guard let key = try? VerificationKey(jwk: jwk) else { continue }
-        if key.verify(alg: alg, signature: jws.signature, input: jws.signingInput) { verifiedBy = jwk; break }
+        if key.verify(alg: alg, signature: jws.signature, input: jws.signingInput) { verified = true; break }
     }
-    guard let verifiedBy else { throw JOSEError.signatureFailed }
+    guard verified else { throw JOSEError.signatureFailed }
 
     guard let claims = try? JSONValue.parseObject(jws.payload) else { throw JOSEError.invalid("JWT Claims Set must be a top-level JSON object") }
     try validateClaims(claims, options: o)
-    return (jws.header, claims, verifiedBy)
+    return (jws.header, claims)
 }
 
 func validateClaims(_ claims: JSONObject, options o: JWTVerifyOptions) throws {
