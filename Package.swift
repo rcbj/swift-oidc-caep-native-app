@@ -24,11 +24,10 @@ let package = Package(
             name: "COIDCCAEPCrypto",
             exclude: [
                 "VENDORED.txt",
-                // Compiled through oidccaep_mldsa.c, which builds all three parameter sets in one unit.
-                "vendor/mldsa-native",
-                "vendor/slhdsa-c/LICENSE",
-                "vendor/secp256k1/COPYING",
-                "vendor/openssl/LICENSE.txt",
+                // Never compiled directly: mldsa-native through oidccaep_mldsa.c (its own namespace
+                // prefix), everything else through the generated wrappers in prefixed/, which rename
+                // every exported symbol to oidccaep_* (scripts/gen-c-prefix.sh).
+                "vendor",
             ],
             cSettings: [
                 .headerSearchPath("config"),

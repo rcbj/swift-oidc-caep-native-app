@@ -7,7 +7,22 @@ macOS 26), SLH-DSA, Ed448 and ECDSA on secp256k1. Verification only.
 
 vendor/ is a copy of upstream files, unmodified. Refresh it with scripts/vendor-c-crypto.sh
 (the pins below are in that script); do not edit it by hand. Everything outside vendor/
-(oidccaep_*.c, include/, config/, shim/) is this repository's code, MIT.
+(oidccaep_*.c, include/, config/, shim/, prefixed/) is this repository's code, MIT.
+
+Symbols are prefixed: every global symbol this target exports starts with oidccaep_, so an
+app that also links libsecp256k1, a static OpenSSL, or an SLH-DSA / SHA-3 library gets no
+duplicate-symbol errors and no cross-binding. SwiftPM never compiles vendor/ directly
+(Package.swift excludes it). mldsa-native uses its own namespace macro (below); for the
+others, scripts/gen-c-prefix.sh compiles the vendored .c files, lists the global symbols
+they define with nm, and writes
+- config/oidccaep_prefix.h: `#define <name> oidccaep_<name>` for each of them, and
+- prefixed/<library>_<file>.c: one wrapper per vendored .c file that includes the prefix
+  header and then the vendored file, unchanged.
+The glue files that call vendored code (oidccaep_ed448.c, oidccaep_secp256k1.c,
+oidccaep_slhdsa.c) include the prefix header first. scripts/vendor-c-crypto.sh runs
+gen-c-prefix.sh after every refresh. scripts/check-c-symbols.sh (run by the Linux unit suite
+and the macOS CI job) lists the built objects' global symbols with nm and fails if any lacks
+the prefix.
 
 | Directory              | Upstream                                  | Version                                    | Licence                         |
 |------------------------|-------------------------------------------|--------------------------------------------|---------------------------------|
@@ -22,10 +37,10 @@ How each is built
 - mldsa-native: oidccaep_mldsa.c includes mldsa_native.c three times (its "monolithic
   multi-level" build) with config/oidccaep_mldsa_config.h: verify API only, portable C
   back end, public symbols prefixed oidccaep_mldsa44/65/87_.
-- slhdsa-c: its .c files compiled as they are; oidccaep_slhdsa.c calls slh_verify and its
+- slhdsa-c: its .c files compiled as they are (through prefixed/); oidccaep_slhdsa.c calls slh_verify and its
   SHAKE256 (also used for Ed448 and the ML-DSA-87-Ed448 composite pre-hash).
-- libsecp256k1: secp256k1.c and the precomputed tables compiled as they are, default
-  settings; oidccaep_secp256k1.c uses the static context (verification needs no randomness).
-- OpenSSL curve448: the field, scalar and point code compiled as it is, against the small
+- libsecp256k1: secp256k1.c and the precomputed tables compiled as they are (through
+  prefixed/), default settings; oidccaep_secp256k1.c uses the static context (verification needs no randomness).
+- OpenSSL curve448: the field, scalar and point code compiled as it is (through prefixed/), against the small
   stand-ins for OpenSSL headers in shim/. eddsa.c (which hashes through OpenSSL's EVP) is not
   vendored; oidccaep_ed448.c is the RFC 8032 section 5.2.7 verification over those functions.

@@ -9,6 +9,8 @@
  * A and R must decode, and [4][S]B == [4]R + [4][k]A (the curve448 decoder multiplies by the
  * cofactor ratio, as OpenSSL's verifier does).
  */
+/* First: the vendored names this file calls are the prefixed ones (scripts/gen-c-prefix.sh). */
+#include "oidccaep_prefix.h"
 #include <string.h>
 #include <openssl/crypto.h>
 #include "vendor/openssl/curve448/curve448_local.h"

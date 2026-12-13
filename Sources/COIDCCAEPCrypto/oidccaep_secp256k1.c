@@ -4,6 +4,8 @@
  *
  * ECDSA verification on secp256k1 (ES256K, RFC 8812) with libsecp256k1.
  */
+/* First: the vendored names this file calls are the prefixed ones (scripts/gen-c-prefix.sh). */
+#include "oidccaep_prefix.h"
 #include <string.h>
 #include "oidccaep_crypto.h"
 #include "vendor/secp256k1/include/secp256k1.h"
