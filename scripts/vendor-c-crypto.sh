@@ -4,8 +4,10 @@
 #
 # Refreshes the C code vendored in Sources/COIDCCAEPCrypto/vendor from its upstream
 # repositories, at the versions pinned below. Only the files the library compiles are
-# copied, with each project's licence. Nothing else in the target is touched: the glue
-# (Sources/COIDCCAEPCrypto/*.c, include/, shim/) is this repository's own code.
+# copied, with each project's licence. Then scripts/gen-c-prefix.sh regenerates the symbol
+# prefixing (config/oidccaep_prefix.h, prefixed/), which needs a C compiler and nm. Nothing else in
+# the target is touched: the glue (Sources/COIDCCAEPCrypto/*.c, include/, shim/) is this
+# repository's own code.
 #
 #   scripts/vendor-c-crypto.sh
 #
@@ -70,6 +72,10 @@ cp "$c448/curve448.c" "$c448/curve448_tables.c" "$c448/scalar.c" "$c448/f_generi
 cp "$c448/arch_32/"* "$dest/openssl/curve448/arch_32/"
 cp "$c448/arch_64/"* "$dest/openssl/curve448/arch_64/"
 cp "$work/openssl/include/internal/constant_time.h" "$work/openssl/include/internal/numbers.h" "$dest/openssl/include/internal/"
+
+# Rename every global symbol of the refreshed code to oidccaep_* (config/oidccaep_prefix.h and
+# the wrappers in prefixed/), so the target never exports the upstream names.
+"$root/scripts/gen-c-prefix.sh"
 
 echo "Vendored into $dest:"
 echo "  mldsa-native $MLDSA_NATIVE_REF ($(git -C "$work/mldsa" rev-parse HEAD))"

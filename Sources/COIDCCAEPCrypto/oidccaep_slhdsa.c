@@ -5,6 +5,8 @@
  * SLH-DSA-SHA2-128s and SLH-DSA-SHAKE-128s verification (FIPS 205) with slhdsa-c, and
  * SHAKE256 (FIPS 202) from the same library.
  */
+/* First: the vendored names this file calls are the prefixed ones (scripts/gen-c-prefix.sh). */
+#include "oidccaep_prefix.h"
 #include "oidccaep_crypto.h"
 #include "vendor/slhdsa-c/slh_dsa.h"
 #include "vendor/slhdsa-c/sha3_api.h"
