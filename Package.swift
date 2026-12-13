@@ -20,6 +20,7 @@ let package = Package(
     targets: [
         // Signature algorithms CryptoKit / swift-crypto do not offer on macOS 13 and Linux: ML-DSA,
         // SLH-DSA, Ed448 and secp256k1, from vendored C libraries (see its VENDORED.txt). Verification only.
+        // Temporary: removed once CryptoKit / swift-crypto provide all of them on the supported macOS versions.
         .target(
             name: "COIDCCAEPCrypto",
             exclude: [
@@ -49,6 +50,8 @@ let package = Package(
                 "OIDCCAEPClient",
                 .product(name: "Crypto", package: "swift-crypto"),
                 .product(name: "_CryptoExtras", package: "swift-crypto"),
+                // Ed448RFC8032Tests calls the C verifier directly as well as through the library.
+                "COIDCCAEPCrypto",
             ],
             // The signature interop vectors, read from disk by SignatureVectorTests.
             exclude: ["Fixtures"]

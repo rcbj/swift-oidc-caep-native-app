@@ -5,6 +5,13 @@ Signature verification CryptoKit / swift-crypto does not provide on every platfo
 package supports (macOS 13+, Linux): ML-DSA-44/65/87 (CryptoKit has only ML-DSA-65/87, from
 macOS 26), SLH-DSA, Ed448 and ECDSA on secp256k1. Verification only.
 
+TEMPORARY. This target exists only because CryptoKit / swift-crypto do not yet provide every
+algorithm the library must verify on the platforms it supports. Today: ML-DSA-44 is missing,
+ML-DSA-65/87 exist only from macOS 26, and there is no SLH-DSA, no Ed448 and no secp256k1.
+Once CryptoKit / swift-crypto cover all of them on every supported macOS version, the library
+moves to the platform implementations and this whole target (vendor/, prefixed/, the glue and
+the hand-written Ed448 verifier) is removed.
+
 vendor/ is a copy of upstream files, unmodified. Refresh it with scripts/vendor-c-crypto.sh
 (the pins below are in that script); do not edit it by hand. Everything outside vendor/
 (oidccaep_*.c, include/, config/, shim/, prefixed/) is this repository's code, MIT.
@@ -43,4 +50,5 @@ How each is built
   prefixed/), default settings; oidccaep_secp256k1.c uses the static context (verification needs no randomness).
 - OpenSSL curve448: the field, scalar and point code compiled as it is (through prefixed/), against the small
   stand-ins for OpenSSL headers in shim/. eddsa.c (which hashes through OpenSSL's EVP) is not
-  vendored; oidccaep_ed448.c is the RFC 8032 section 5.2.7 verification over those functions.
+  vendored; oidccaep_ed448.c is the RFC 8032 section 5.2.7 verification over those functions,
+  tested against RFC 8032 section 7.4's Ed448 vectors (Tests/OIDCCAEPClientTests/Ed448RFC8032Tests.swift).
