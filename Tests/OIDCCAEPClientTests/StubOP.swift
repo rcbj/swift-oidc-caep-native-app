@@ -43,6 +43,10 @@ actor StubOP: HTTPTransport {
     var refreshIDToken = true
     var userinfoSub: String?
     var tokenDelay: UInt64 = 0
+    /// When set, every issued ID token is passed through it (a JWE encryptor).
+    var encryptIDToken: (@Sendable (String) throws -> String)?
+    /// When set, UserInfo answers application/jwt: the signed claims passed through it (identity for a signed response).
+    var userinfoJWT: (@Sendable (String) throws -> String)?
     /// Like iya-sts's ssf.maxStreams: a create past it is refused with 403 access_denied.
     var maxStreams = 25
 
@@ -241,7 +245,15 @@ actor StubOP: HTTPTransport {
                 return HTTPResponse(url: url, status: 401, headers: ["www-authenticate": "DPoP error=\"invalid_token\""])
             }
             _ = token
-            return try json(["sub": .string(userinfoSub ?? grant.sub), "email": .string(email), "name": "Alice Example"])
+            let info: JSONObject = ["sub": .string(userinfoSub ?? grant.sub), "email": .string(email), "name": "Alice Example"]
+            if let userinfoJWT {
+                var claims = info
+                claims["iss"] = .string(ISSUER)
+                claims["aud"] = .string(CLIENT_ID)
+                let jwt = try userinfoJWT(try signIDToken(claims))
+                return HTTPResponse(url: url, status: 200, headers: ["content-type": "application/jwt"], body: Data(jwt.utf8))
+            }
+            return try json(.object(info))
         case ("POST", "/revoke"):
             if let t = form.get("token") { revoked.append(t); refreshTokens[t] = nil; accessTokens[t] = nil }
             return HTTPResponse(url: url, status: 200)
@@ -319,7 +331,8 @@ actor StubOP: HTTPTransport {
                                       "at_hash": .string(tokenHash(access, alg: idTokenAlg))]
             if let nonce { claims["nonce"] = .string(nonce) }
             mutateIDToken?(&claims)
-            out["id_token"] = .string(try signIDToken(claims))
+            let signed = try signIDToken(claims)
+            out["id_token"] = .string(try encryptIDToken.map { try $0(signed) } ?? signed)
         }
         return out
     }

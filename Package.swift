@@ -14,12 +14,13 @@ let package = Package(
     ],
     dependencies: [
         // Apple's swift-crypto: CryptoKit's API on every platform (it re-exports CryptoKit on Apple
-        // platforms), plus _CryptoExtras for RSA signature verification.
+        // platforms), plus _CryptoExtras for RSA signing, verification and RSA-OAEP / AES-CBC decryption.
         .package(url: "https://github.com/apple/swift-crypto.git", "3.8.0"..<"6.0.0"),
     ],
     targets: [
-        // Signature algorithms CryptoKit / swift-crypto do not offer on macOS 13 and Linux: ML-DSA,
-        // SLH-DSA, Ed448 and secp256k1, from vendored C libraries (see its VENDORED.txt). Verification only.
+        // Algorithms CryptoKit / swift-crypto do not offer on macOS 13 and Linux: ML-DSA, SLH-DSA, Ed448,
+        // secp256k1 (signing and verification), ML-KEM, X448, SHA3-256 and KMAC256 (JWE decryption),
+        // from vendored C libraries (see its VENDORED.txt).
         // Temporary: removed once CryptoKit / swift-crypto provide all of them on the supported macOS versions.
         .target(
             name: "COIDCCAEPCrypto",

@@ -66,7 +66,14 @@ The integration guide, the reference with every option's default, and the demo a
 - ``SecureEnclaveKeyStore``
 - ``KeychainKeyStore``
 - ``MemoryKeyStore``
+- ``SoftwareKeyStore``
 - ``DPoPKey``
+- ``SoftwareSigner``
+
+### Encrypted ID tokens and UserInfo
+
+- ``JWEDecryptionOptions``
+- ``JWEDecryptionKey``
 
 ### Receiving CAEP events
 

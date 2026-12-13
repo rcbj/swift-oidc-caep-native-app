@@ -17,6 +17,7 @@
 set -eu
 
 MLDSA_NATIVE_REF=v2.1.0                                     # pq-code-package/mldsa-native
+MLKEM_NATIVE_REF=v2.1.0                                     # pq-code-package/mlkem-native
 SLHDSA_C_REF=4d41884ab277ad7511fdc54123744a565b79b9a1       # pq-code-package/slhdsa-c (no releases yet)
 SECP256K1_REF=v0.8.0                                        # bitcoin-core/secp256k1
 OPENSSL_REF=openssl-3.5.10                                  # openssl/openssl (curve448 only)
@@ -49,6 +50,14 @@ cp "$work/mldsa/mldsa/mldsa_native.c" "$work/mldsa/mldsa/mldsa_native.h" "$dest/
 cp "$work/mldsa/mldsa/src/"*.c "$work/mldsa/mldsa/src/"*.h "$work/mldsa/mldsa/src/"*.inc "$dest/mldsa-native/src/"
 cp "$work/mldsa/mldsa/src/fips202/"*.c "$work/mldsa/mldsa/src/fips202/"*.h "$dest/mldsa-native/src/fips202/"
 
+# ML-KEM-512/768/1024 (FIPS 203). The portable C back end only, like mldsa-native.
+fetch https://github.com/pq-code-package/mlkem-native.git "$MLKEM_NATIVE_REF" mlkem /mlkem /LICENSE
+mkdir -p "$dest/mlkem-native/src/fips202"
+cp "$work/mlkem/LICENSE" "$dest/mlkem-native/"
+cp "$work/mlkem/mlkem/mlkem_native.c" "$work/mlkem/mlkem/mlkem_native.h" "$dest/mlkem-native/"
+cp "$work/mlkem/mlkem/src/"*.c "$work/mlkem/mlkem/src/"*.h "$work/mlkem/mlkem/src/"*.inc "$dest/mlkem-native/src/"
+cp "$work/mlkem/mlkem/src/fips202/"*.c "$work/mlkem/mlkem/src/fips202/"*.h "$dest/mlkem-native/src/fips202/"
+
 # SLH-DSA (FIPS 205), every parameter set; also the SHA-3/SHAKE the glue uses.
 fetch https://github.com/pq-code-package/slhdsa-c.git "$SLHDSA_C_REF" slhdsa
 mkdir -p "$dest/slhdsa-c"
@@ -79,6 +88,7 @@ cp "$work/openssl/include/internal/constant_time.h" "$work/openssl/include/inter
 
 echo "Vendored into $dest:"
 echo "  mldsa-native $MLDSA_NATIVE_REF ($(git -C "$work/mldsa" rev-parse HEAD))"
+echo "  mlkem-native $MLKEM_NATIVE_REF ($(git -C "$work/mlkem" rev-parse HEAD))"
 echo "  slhdsa-c     $SLHDSA_C_REF"
 echo "  secp256k1    $SECP256K1_REF ($(git -C "$work/secp256k1" rev-parse HEAD))"
 echo "  openssl      $OPENSSL_REF ($(git -C "$work/openssl" rev-parse HEAD))"
