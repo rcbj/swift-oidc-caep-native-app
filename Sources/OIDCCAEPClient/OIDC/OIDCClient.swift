@@ -31,6 +31,62 @@ public struct DPoPOptions: Sendable {
     }
 }
 
+/// Encrypted ID Tokens and UserInfo responses (JWE, OpenID Connect Core section 10.2): the keys this client decrypts
+/// with and the algorithms it registered.
+///
+/// Register the same values with the provider: `id_token_encrypted_response_alg` / `_enc`,
+/// `userinfo_encrypted_response_alg` / `_enc`, and the keys' public halves (``jwks``) as the client's `jwks` (or at its
+/// `jwks_uri`). ``registrationMetadata()`` is that set of members. On iya-sts, the ML-KEM and HPKE algs are offered
+/// and accepted at registration only while the realm's `keys.offerKemEncryption` is on (it is off by default).
+///
+/// When an alg is set here, the response must be encrypted with exactly it (an unencrypted ID Token or UserInfo
+/// response is refused), and the content encryption must be the `enc` set here, or, when none is, any AES-GCM `enc`
+/// (the AES-CBC-HMAC ones as well with ``allowCbc``). The decrypted content must be a signed JWT, verified as an
+/// unencrypted one would be: an encrypted but unsigned token is refused.
+public struct JWEDecryptionOptions: Sendable {
+    /// The decryption keys; one that fits each registered alg is required.
+    public var keys: [JWEDecryptionKey]
+    public var idTokenEncryptedResponseAlg: String?
+    public var idTokenEncryptedResponseEnc: String?
+    public var userinfoEncryptedResponseAlg: String?
+    public var userinfoEncryptedResponseEnc: String?
+    /// Accept A128CBC-HS256, A192CBC-HS384 and A256CBC-HS512 content encryption (iya-sts's `crypto.allowCbcJwe`). Default off.
+    public var allowCbc: Bool
+
+    public init(keys: [JWEDecryptionKey], idTokenEncryptedResponseAlg: String? = nil, idTokenEncryptedResponseEnc: String? = nil,
+                userinfoEncryptedResponseAlg: String? = nil, userinfoEncryptedResponseEnc: String? = nil, allowCbc: Bool = false) {
+        self.keys = keys
+        self.idTokenEncryptedResponseAlg = idTokenEncryptedResponseAlg
+        self.idTokenEncryptedResponseEnc = idTokenEncryptedResponseEnc
+        self.userinfoEncryptedResponseAlg = userinfoEncryptedResponseAlg
+        self.userinfoEncryptedResponseEnc = userinfoEncryptedResponseEnc
+        self.allowCbc = allowCbc
+    }
+
+    /// The public keys to register, as a JWK Set.
+    public var jwks: JSONObject { ["keys": .array(keys.map { .object($0.publicJWK) })] }
+
+    /// The client metadata to register these settings with (OpenID Connect Dynamic Client Registration section 2).
+    public func registrationMetadata() -> JSONObject {
+        var m: JSONObject = ["jwks": .object(jwks)]
+        if let a = idTokenEncryptedResponseAlg {
+            m["id_token_encrypted_response_alg"] = .string(a)
+            if let e = idTokenEncryptedResponseEnc { m["id_token_encrypted_response_enc"] = .string(e) }
+        }
+        if let a = userinfoEncryptedResponseAlg {
+            m["userinfo_encrypted_response_alg"] = .string(a)
+            if let e = userinfoEncryptedResponseEnc { m["userinfo_encrypted_response_enc"] = .string(e) }
+        }
+        return m
+    }
+
+    /// The policy for a response registered with `alg` and `enc`.
+    func policy(alg: String, enc: String?) -> JWEPolicy {
+        let encs: Set<String> = enc.map { [$0] } ?? (allowCbc ? Set(jweContentEncryptionAlgorithms) : ["A128GCM", "A192GCM", "A256GCM"])
+        return JWEPolicy(algs: [alg], encs: encs)
+    }
+}
+
 /// How an ``OIDCClient`` behaves. Only `clientID` is required; every default is the safe one.
 public struct OIDCClientOptions: Sendable {
     /// A PUBLIC client (`token_endpoint_auth_method` none). There is no client secret.
@@ -54,6 +110,8 @@ public struct OIDCClientOptions: Sendable {
     public var requireDPoP: Bool?
     /// The only `alg` a signed UserInfo response may use. Default: any asymmetric algorithm.
     public var userinfoSignedResponseAlg: String?
+    /// Encrypted ID Tokens and UserInfo responses (JWE). Off when nil: an encrypted response is then refused.
+    public var encryption: JWEDecryptionOptions?
     /// Where state, nonce and the PKCE verifier wait for the callback.
     public var transactionStore: any TransactionStore
     /// How long an authorization request stays redeemable (seconds).
@@ -79,7 +137,7 @@ public struct OIDCClientOptions: Sendable {
     public init(clientID: String, redirectURI: URL? = nil, postLogoutRedirectURI: URL? = nil, scope: String? = nil,
                 resource: [String] = [], idTokenSignedResponseAlg: String = "RS256", par: PARMode = .auto,
                 dpop: DPoPOptions? = nil, requireDPoP: Bool? = nil, userinfoSignedResponseAlg: String? = nil,
-                transactionStore: any TransactionStore = MemoryTransactionStore(), transactionTTL: TimeInterval = 600,
+                encryption: JWEDecryptionOptions? = nil, transactionStore: any TransactionStore = MemoryTransactionStore(), transactionTTL: TimeInterval = 600,
                 maxIDTokenAge: TimeInterval = 600, enforceACR: Bool = true, requireAuthTime: Bool = false,
                 allowInsecureRequests: Bool = false, clockTolerance: TimeInterval = 30, httpTimeout: TimeInterval = 10,
                 discoveryCacheTTL: TimeInterval = 3600, transport: any HTTPTransport = URLSessionTransport(),
@@ -94,6 +152,7 @@ public struct OIDCClientOptions: Sendable {
         self.dpop = dpop
         self.requireDPoP = requireDPoP
         self.userinfoSignedResponseAlg = userinfoSignedResponseAlg
+        self.encryption = encryption
         self.transactionStore = transactionStore
         self.transactionTTL = transactionTTL
         self.maxIDTokenAge = maxIDTokenAge
@@ -277,6 +336,8 @@ public final class OIDCClient: Sendable {
             throw OIDCError.validation("OP does not support ID token alg \(o.idTokenSignedResponseAlg)")
         }
 
+        if let e = o.encryption { try Self.checkEncryption(e, m) }
+
         // PAR (RFC 9126).
         let parEndpoint = m.pushedAuthorizationRequestEndpoint
         if m.requirePushedAuthorizationRequests, parEndpoint == nil {
@@ -288,14 +349,33 @@ public final class OIDCClient: Sendable {
 
         // DPoP (RFC 9449).
         if let d = o.dpop {
+            // The algorithm comes from the key; an explicit alg must fit it, and the provider must accept it.
+            let offered = m.dpopSigningAlgValuesSupported
+            func offeredCheck(_ alg: String) throws {
+                if let offered, !offered.contains(alg) {
+                    throw OIDCError.validation("The OP does not accept DPoP proofs signed \(alg) (dpop_signing_alg_values_supported: \(offered.joined(separator: ", ")))",
+                                               code: "dpop_not_supported")
+                }
+            }
             if let key = d.key {
+                if let alg = d.alg, alg != key.alg { throw OIDCError.usage("DPoPOptions.alg \(alg) does not fit the DPoP key, which signs \(key.alg)") }
+                try offeredCheck(key.alg)
                 dpopKey = key
                 dpopExtractable = true
             } else {
-                let offered = m.dpopSigningAlgValuesSupported
                 let creatable = d.keyStore.supportedAlgorithms
-                guard let alg = d.alg ?? (offered.map { list in creatable.first(where: list.contains) } ?? creatable.first) else {
-                    throw OIDCError.validation("The OP accepts no DPoP algorithm this key store creates (\(creatable.joined(separator: ", ")))", code: "dpop_not_supported")
+                let alg: String
+                if let wanted = d.alg {
+                    guard creatable.contains(wanted) else {
+                        throw OIDCError.validation("The DPoP key store cannot create a \(wanted) key (it creates \(creatable.joined(separator: ", ")))", code: "dpop_not_supported")
+                    }
+                    try offeredCheck(wanted)
+                    alg = wanted
+                } else {
+                    guard let first = offered.map({ list in creatable.first(where: list.contains) }) ?? creatable.first else {
+                        throw OIDCError.validation("The OP accepts no DPoP algorithm this key store creates (\(creatable.joined(separator: ", ")))", code: "dpop_not_supported")
+                    }
+                    alg = first
                 }
                 dpopKey = try await DPoPKey.loadOrCreate(store: d.keyStore, alg: alg)
                 dpopExtractable = d.keyStore.isExtractable
@@ -326,7 +406,37 @@ public final class OIDCClient: Sendable {
             dpop: dpopKey.map { ($0.alg, $0.thumbprint, dpopExtractable) },
             resourceIndicators: options.resource,
             tlsEnforced: !options.allowInsecureRequests,
-            idToken: "alg \(options.idTokenSignedResponseAlg), typ checked, iat ≤ \(Int(options.maxIDTokenAge))s, at_hash, acr \(options.enforceACR ? "enforced" : "not enforced")")
+            idToken: "alg \(options.idTokenSignedResponseAlg), typ checked, iat ≤ \(Int(options.maxIDTokenAge))s, at_hash, acr \(options.enforceACR ? "enforced" : "not enforced")"
+                + (options.encryption?.idTokenEncryptedResponseAlg.map { ", encrypted \($0)" } ?? ""))
+    }
+
+    /// Refuses encryption settings this library cannot honour, or that the provider says it does not support.
+    private static func checkEncryption(_ e: JWEDecryptionOptions, _ m: ProviderMetadata) throws {
+        for (what, alg, enc) in [("id_token", e.idTokenEncryptedResponseAlg, e.idTokenEncryptedResponseEnc),
+                                 ("userinfo", e.userinfoEncryptedResponseAlg, e.userinfoEncryptedResponseEnc)] {
+            guard let alg else {
+                if enc != nil { throw OIDCError.usage("\(what)_encrypted_response_enc needs \(what)_encrypted_response_alg") }
+                continue
+            }
+            guard jweKeyManagementAlgorithms.contains(alg) else {
+                throw OIDCError.usage("JWE alg \(alg) cannot be decrypted by this library (supported: \(jweKeyManagementAlgorithms.joined(separator: ", ")))")
+            }
+            let integrated = HPKESuite.of(alg)?.keyEncryption == false
+            if let enc {
+                if integrated { throw OIDCError.usage("\(alg) (integrated HPKE) has no enc") }
+                guard jweContentEncryptionAlgorithms.contains(enc) else { throw OIDCError.usage("JWE enc \(enc) cannot be decrypted by this library") }
+                if !e.allowCbc, !enc.hasSuffix("GCM") { throw OIDCError.usage("JWE enc \(enc) is AES-CBC-HMAC: set allowCbc to accept it") }
+            }
+            guard e.keys.contains(where: { $0.canDecrypt(alg) }) else {
+                throw OIDCError.usage("No decryption key for \(alg): add one (JWEDecryptionKey.generate(alg: \"\(alg)\"))")
+            }
+            if let list = m["\(what)_encryption_alg_values_supported"]?.stringArrayValue, !list.contains(alg) {
+                throw OIDCError.validation("The OP does not support \(what) encryption alg \(alg)", code: "encryption_not_supported")
+            }
+            if let enc, let list = m["\(what)_encryption_enc_values_supported"]?.stringArrayValue, !list.contains(enc) {
+                throw OIDCError.validation("The OP does not support \(what) encryption enc \(enc)", code: "encryption_not_supported")
+            }
+        }
     }
 
     // MARK: Authorization request
@@ -453,10 +563,13 @@ public final class OIDCClient: Sendable {
         body.append("redirect_uri", transaction.redirectURI)
         body.append("code_verifier", transaction.codeVerifier)
         for r in options.resource { body.append("resource", r) }
-        let tokens = try await tokenRequest(body)
-        guard let idToken = tokens.string("id_token") else { throw OIDCError.validation("Token response did not include an id_token", code: "id_token_missing") }
+        var tokens = try await tokenRequest(body)
+        guard let received = tokens.string("id_token") else { throw OIDCError.validation("Token response did not include an id_token", code: "id_token_missing") }
+        // An encrypted ID token is decrypted first; the token set keeps the signed ID token inside it.
+        let idToken = try openIDToken(received)
+        tokens["id_token"] = .string(idToken)
 
-        let claims = try await validateIDToken(idToken, nonce: transaction.nonce, maxAge: transaction.maxAge,
+        let claims = try await validateSignedIDToken(idToken, nonce: transaction.nonce, maxAge: transaction.maxAge,
                                                acrValues: transaction.acrValues, accessToken: tokens.string("access_token"))
         // The request named an account; a sign-in as somebody else is not that account.
         if let expected = transaction.expectedSub, claims.string("sub") != expected {
@@ -524,12 +637,14 @@ public final class OIDCClient: Sendable {
             throw OIDCError.validation("Refresh of DPoP-bound tokens returned token_type \(tokenType)", code: "dpop_downgrade")
         }
         var claims = previousClaims
-        if let idToken = tokens.string("id_token") {
+        if let received = tokens.string("id_token") {
             guard let previousClaims else {
                 throw OIDCError.validation("The refresh returned an ID token, and there are no previous ID token claims to check it against (OIDC Core §12.2); pass a TokenSet or previousClaims",
                                            code: "invalid_id_token")
             }
-            claims = try await validateIDToken(idToken, accessToken: tokens.string("access_token"), previousClaims: previousClaims)
+            let idToken = try openIDToken(received)
+            tokens["id_token"] = .string(idToken)
+            claims = try await validateSignedIDToken(idToken, accessToken: tokens.string("access_token"), previousClaims: previousClaims)
         }
         if tokens["refresh_token"] == nil { tokens["refresh_token"] = .string(refreshToken) }
         if tokens["id_token"] == nil, let id = previous?.idToken { tokens["id_token"] = .string(id) }
@@ -590,10 +705,24 @@ public final class OIDCClient: Sendable {
             let error = www.range(of: "error=\"([^\"]+)\"", options: .regularExpression).map { String(www[$0].dropFirst(7).dropLast()) } ?? "invalid_token"
             throw OIDCError.oauth(error: error, description: www, status: 401)
         }
+        let encryptedAlg = options.encryption?.userinfoEncryptedResponseAlg
+        let isJWT = (res.header("content-type") ?? "").contains("application/jwt")
+        let body = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dots = body.filter { $0 == "." }.count
+        if let encryptedAlg, !isJWT || dots != 4 {
+            throw OIDCError.validation("The UserInfo response is not encrypted, though this client registered \(encryptedAlg)", code: "invalid_userinfo")
+        }
         let claims: JSONObject
-        if (res.header("content-type") ?? "").contains("application/jwt") {
+        if isJWT {
+            var jwt = body
+            if dots == 4 {
+                guard let encryptedAlg, let e = options.encryption else {
+                    throw OIDCError.validation("The UserInfo response is encrypted, and this client has no UserInfo encryption configured", code: "invalid_userinfo")
+                }
+                jwt = try openNested(jwt, e, e.policy(alg: encryptedAlg, enc: e.userinfoEncryptedResponseEnc), what: "UserInfo response", code: "invalid_userinfo")
+            }
             do {
-                claims = try await verifyJWT(res.text.trimmingCharacters(in: .whitespacesAndNewlines), keys: jwks, options: JWTVerifyOptions(
+                claims = try await verifyJWT(jwt, keys: jwks, options: JWTVerifyOptions(
                     algorithms: options.userinfoSignedResponseAlg.map { [$0] } ?? asymmetricJWSAlgorithms,
                     issuer: metadata.issuer, audience: [options.clientID], clockTolerance: options.clockTolerance, now: now)).claims
             } catch let e as JOSEError {
@@ -676,9 +805,40 @@ public final class OIDCClient: Sendable {
 
     // MARK: ID token validation (OIDC Core §3.1.3.7, §12.2; RFC 8725)
 
-    /// Validates an ID token and returns its claims.
+    /// Validates an ID token and returns its claims. An encrypted ID token (a JWE, with ``JWEDecryptionOptions``) is
+    /// decrypted first, and the signed ID token inside it validated.
     public func validateIDToken(_ idToken: String, nonce: String? = nil, maxAge: Int? = nil, acrValues: String? = nil,
                                 accessToken: String? = nil, previousClaims: JSONObject? = nil) async throws -> JSONObject {
+        try await validateSignedIDToken(try openIDToken(idToken), nonce: nonce, maxAge: maxAge, acrValues: acrValues,
+                                        accessToken: accessToken, previousClaims: previousClaims)
+    }
+
+    /// The signed ID token in `received`: `received` itself when this client has no ID token encryption registered,
+    /// else the nested JWS of the JWE `received` must be. Encryption registered and a plain JWS received is a downgrade.
+    func openIDToken(_ received: String) throws -> String {
+        let parts = received.filter { $0 == "." }.count + 1
+        guard let e = options.encryption, let alg = e.idTokenEncryptedResponseAlg else {
+            if parts == 5 { throw OIDCError.validation("The ID token is encrypted, and this client has no ID token encryption configured", code: "invalid_id_token") }
+            return received
+        }
+        guard parts == 5 else { throw OIDCError.validation("The ID token is not encrypted, though this client registered \(alg)", code: "invalid_id_token") }
+        return try openNested(received, e, e.policy(alg: alg, enc: e.idTokenEncryptedResponseEnc), what: "ID token", code: "invalid_id_token")
+    }
+
+    /// Decrypts a JWE whose content must be a signed JWT (OIDC Core section 10.2: sign, then encrypt), and returns that JWT.
+    private func openNested(_ token: String, _ e: JWEDecryptionOptions, _ policy: JWEPolicy, what: String, code: String) throws -> String {
+        let plaintext: Data
+        do { plaintext = try decryptJWE(token, keys: e.keys, policy: policy).plaintext } catch let x as JOSEError {
+            throw OIDCError.validation("\(what) decryption failed: \(x)", code: code)
+        }
+        guard let inner = String(data: plaintext, encoding: .utf8), inner.filter({ $0 == "." }).count == 2, (try? CompactJWS(inner)) != nil else {
+            throw OIDCError.validation("The encrypted \(what) does not hold a signed JWT: an unsigned one is refused", code: code)
+        }
+        return inner
+    }
+
+    private func validateSignedIDToken(_ idToken: String, nonce: String? = nil, maxAge: Int? = nil, acrValues: String? = nil,
+                                       accessToken: String? = nil, previousClaims: JSONObject? = nil) async throws -> JSONObject {
         let expectedAlg = options.idTokenSignedResponseAlg
         let header: JSONObject
         do { header = try CompactJWS(idToken).header } catch {

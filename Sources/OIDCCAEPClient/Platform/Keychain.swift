@@ -81,8 +81,10 @@ public actor KeychainTokenStore: TokenStore {
     public nonisolated var isPersistent: Bool { true }
 }
 
-/// A software DPoP key whose private bytes are kept in the Keychain. Use it where the Secure Enclave is
-/// unavailable; ``SecureEnclaveKeyStore`` keeps a key nothing can read out.
+/// A software DPoP key (``SoftwareSigner``, any of ``dpopAlgorithms``) whose private JWK is kept in the Keychain. Use
+/// it where the Secure Enclave is unavailable, or for an algorithm it cannot hold (anything but ES256, post-quantum
+/// keys included); ``SecureEnclaveKeyStore`` keeps a P-256 key nothing can read out, this store a key the app's
+/// process can.
 public actor KeychainKeyStore: DPoPKeyStore {
     private let items: KeychainItems
     private let account: String
@@ -93,15 +95,19 @@ public actor KeychainKeyStore: DPoPKeyStore {
     }
 
     public func load(alg: String) throws -> (any JWSSigner)? {
-        guard let data = try items.get(account), let saved = try? JSONValue.parseObject(data), saved.string("alg") == alg,
-              let raw = saved.string("key").flatMap(Base64URL.decode) else { return nil }
-        return try SoftwareECSigner(alg: alg, rawPrivateKey: raw)
+        guard let data = try items.get(account), let saved = try? JSONValue.parseObject(data) else { return nil }
+        // Earlier versions kept {"alg", "key": raw EC private key}; now the private JWK.
+        if saved["kty"] == nil {
+            guard saved.string("alg") == alg, let raw = saved.string("key").flatMap(Base64URL.decode) else { return nil }
+            return try SoftwareECSigner(alg: alg, rawPrivateKey: raw)
+        }
+        guard let signer = try? SoftwareSigner(jwk: saved), signer.alg == alg else { return nil }
+        return signer
     }
 
     public func create(alg: String) throws -> any JWSSigner {
-        let signer = try SoftwareECSigner(alg: alg)
-        let saved: JSONObject = ["alg": .string(alg), "key": .string(Base64URL.encode(signer.rawPrivateKey))]
-        try items.set(account, try JSONValue.object(saved).jsonData())
+        let signer = try SoftwareSigner.generate(alg: alg)
+        try items.set(account, try JSONValue.object(signer.privateJWK).jsonData())
         return signer
     }
 

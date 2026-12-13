@@ -12,8 +12,9 @@
 #   prefixed/*.c                one wrapper per vendored .c file: the prefix header, then
 #                               the vendored file. SwiftPM compiles these; vendor/ is excluded.
 #
-# mldsa-native is not listed: it has its own namespace macro (MLD_CONFIG_NAMESPACE_PREFIX in
-# config/oidccaep_mldsa_config.h) and is compiled through oidccaep_mldsa.c.
+# mldsa-native and mlkem-native are not listed: each has its own namespace macro
+# (MLD_CONFIG_NAMESPACE_PREFIX in config/oidccaep_mldsa_config.h, MLK_CONFIG_NAMESPACE_PREFIX in
+# config/oidccaep_mlkem_config.h) and is compiled through oidccaep_mldsa.c / oidccaep_mlkem.c.
 #
 # Needs a C compiler and nm (cc or clang, nm; or set CC/NM). scripts/vendor-c-crypto.sh runs it after
 # every refresh. Without a local toolchain, run it in the test image:
@@ -32,8 +33,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 cd "$target"
-# Every vendored translation unit SwiftPM compiled before prefixing, mldsa-native aside.
-sources=$(find vendor -name '*.c' ! -path 'vendor/mldsa-native/*' | LC_ALL=C sort)
+# Every vendored translation unit SwiftPM compiled before prefixing, mldsa-native and mlkem-native aside.
+sources=$(find vendor -name '*.c' ! -path 'vendor/mldsa-native/*' ! -path 'vendor/mlkem-native/*' | LC_ALL=C sort)
 
 # Defined global symbols, upstream names (compiled without the prefix header).
 for src in $sources; do

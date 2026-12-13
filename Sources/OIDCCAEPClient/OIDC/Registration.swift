@@ -87,6 +87,9 @@ extension OIDCClient {
         var request = clientMetadata
         request["token_endpoint_auth_method"] = "none"
         if options.dpop != nil, request["dpop_bound_access_tokens"] == nil { request["dpop_bound_access_tokens"] = true }
+        if let e = options.encryption {
+            for (k, v) in e.registrationMetadata() where request[k] == nil && (k != "jwks" || request["jwks_uri"] == nil) { request[k] = v }
+        }
         let registration = try await ClientRegistration.register(metadata: provider, clientMetadata: request, initialAccessToken: initialAccessToken,
                                                                  allowInsecureRequests: options.allowInsecureRequests, transport: options.transport,
                                                                  timeout: options.httpTimeout)
@@ -105,6 +108,14 @@ extension OIDCClient {
                                        ?? request["post_logout_redirect_uris"]?.stringArrayValue?.first).flatMap(URL.init(string:))
         }
         o.idTokenSignedResponseAlg = registration.string("id_token_signed_response_alg") ?? request.string("id_token_signed_response_alg") ?? "RS256"
+        if var e = o.encryption {
+            func v(_ k: String) -> String? { registration.string(k) ?? request.string(k) }
+            e.idTokenEncryptedResponseAlg = v("id_token_encrypted_response_alg")
+            e.idTokenEncryptedResponseEnc = v("id_token_encrypted_response_enc")
+            e.userinfoEncryptedResponseAlg = v("userinfo_encrypted_response_alg")
+            e.userinfoEncryptedResponseEnc = v("userinfo_encrypted_response_enc")
+            o.encryption = e
+        }
         return (try await fromMetadata(metadata, options: o), registration)
     }
 }

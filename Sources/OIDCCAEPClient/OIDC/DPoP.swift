@@ -4,16 +4,23 @@
 import Crypto
 import Foundation
 
-/// DPoP proof algorithms this library can create, in preference order.
-public let dpopAlgorithms: [String] = ["ES256", "ES384", "ES512"]
+/// DPoP proof algorithms this library can create, in preference order: every algorithm in ``signingAlgorithms``
+/// (``SoftwareSigner``). `EdDSA` DPoP keys are Ed25519: an Ed448 DPoP key is refused (``dpopEd448Issue``).
+public let dpopAlgorithms: [String] = signingAlgorithms
+
+/// iya-sts refuses an Ed448 DPoP key until this issue is fixed, so this library refuses to make one.
+public let dpopEd448Issue = "rcbj/iya-sts#2708"
 
 /// Where a DPoP key pair is kept between launches.
 ///
-/// - ``MemoryKeyStore``: a software key in memory (a new key every launch).
-/// - ``KeychainKeyStore``: a software key whose private bytes are kept in the Keychain.
+/// - ``MemoryKeyStore``: a software key in memory (a new key every launch), any of ``dpopAlgorithms``.
+/// - ``SoftwareKeyStore``: a software key kept as a private JWK in a ``TokenStore``, any of ``dpopAlgorithms``.
+/// - ``KeychainKeyStore``: a software key whose private JWK is kept in the Keychain, any of ``dpopAlgorithms``.
 /// - ``SecureEnclaveKeyStore``: a P-256 key generated in the Secure Enclave. Its private key can never be
 ///   read out, by this app or anything else, so a stolen access or refresh token is useless elsewhere —
-///   the counterpart of the browser's non-extractable WebCrypto key.
+///   the counterpart of the browser's non-extractable WebCrypto key. The Secure Enclave holds P-256 keys only, so
+///   a post-quantum DPoP key (ML-DSA, SLH-DSA, a composite) is always a software key: anything that can read the
+///   app's memory or its Keychain item can read it out. That is the trade-off of a post-quantum proof today.
 public protocol DPoPKeyStore: Sendable {
     /// The key kept for `alg`, if any.
     func load(alg: String) async throws -> (any JWSSigner)?
@@ -33,11 +40,40 @@ public actor MemoryKeyStore: DPoPKeyStore {
     public init() {}
     public func load(alg: String) -> (any JWSSigner)? { signer?.alg == alg ? signer : nil }
     public func create(alg: String) throws -> any JWSSigner {
-        let s = try SoftwareECSigner(alg: alg)
+        let s = try SoftwareSigner.generate(alg: alg)
         signer = s
         return s
     }
     public func delete() { signer = nil }
+    public nonisolated var supportedAlgorithms: [String] { dpopAlgorithms }
+    public nonisolated var isExtractable: Bool { true }
+}
+
+/// A software DPoP key (``SoftwareSigner``, any of ``dpopAlgorithms``) kept as a private JWK under `name` in a
+/// ``TokenStore``. The key is only as safe as the store: on macOS prefer ``KeychainKeyStore`` (or
+/// ``SecureEnclaveKeyStore`` for ES256); on Linux the store decides where the private key lives.
+public actor SoftwareKeyStore: DPoPKeyStore {
+    private let store: any TokenStore
+    private let name: String
+
+    public init(store: any TokenStore, name: String = "oidc-caep-dpop-key") {
+        self.store = store
+        self.name = name
+    }
+
+    public func load(alg: String) async throws -> (any JWSSigner)? {
+        guard let data = try await store.get(name), let jwk = try? JSONValue.parseObject(data),
+              let signer = try? SoftwareSigner(jwk: jwk), signer.alg == alg else { return nil }
+        return signer
+    }
+
+    public func create(alg: String) async throws -> any JWSSigner {
+        let signer = try SoftwareSigner.generate(alg: alg)
+        try await store.set(name, try JSONValue.object(signer.privateJWK).jsonData())
+        return signer
+    }
+
+    public func delete() async throws { try await store.delete(name) }
     public nonisolated var supportedAlgorithms: [String] { dpopAlgorithms }
     public nonisolated var isExtractable: Bool { true }
 }
@@ -53,15 +89,23 @@ public struct DPoPKey: Sendable {
     /// RFC 7638 SHA-256 thumbprint of the public key (the `jkt`).
     public let thumbprint: String
 
-    public init(signer: any JWSSigner) {
+    /// A DPoP key for `signer`. Refused (`dpop_not_supported`): an algorithm outside ``dpopAlgorithms``, and an Ed448
+    /// key, which iya-sts refuses until ``dpopEd448Issue`` is fixed.
+    public init(signer: any JWSSigner) throws {
+        if signer.alg == "EdDSA", signer.publicJWK.string("crv") == "Ed448" {
+            throw OIDCError.validation("Ed448 DPoP keys are refused: iya-sts does not accept them yet (\(dpopEd448Issue)); use an Ed25519 EdDSA key", code: "dpop_not_supported")
+        }
+        guard dpopAlgorithms.contains(signer.alg) else {
+            throw OIDCError.validation("\(signer.alg) is not a DPoP algorithm this library signs (\(dpopAlgorithms.joined(separator: ", ")))", code: "dpop_not_supported")
+        }
         self.signer = signer
         thumbprint = jwkThumbprint(signer.publicJWK)
     }
 
     /// Loads the key held in `store` for `alg`, or creates one there.
     public static func loadOrCreate(store: any DPoPKeyStore, alg: String = "ES256") async throws -> DPoPKey {
-        if let held = try await store.load(alg: alg) { return DPoPKey(signer: held) }
-        return DPoPKey(signer: try await store.create(alg: alg))
+        if let held = try await store.load(alg: alg) { return try DPoPKey(signer: held) }
+        return try DPoPKey(signer: try await store.create(alg: alg))
     }
 
     /// A DPoP proof JWT (RFC 9449 §4.2) for one request.

@@ -33,6 +33,7 @@ enum JOSEError: Error, CustomStringConvertible {
     case expired(claim: String, String)  // JWTExpired
     case noMatchingKey                   // JWKSNoMatchingKey: may pass after the JWKS is fetched again
     case jwksUnavailable(String)         // the JWKS could not be fetched or read: may pass later
+    case decryptionFailed                // JWEDecryptionFailed: every cryptographic failure of a JWE, alike
 
     var description: String {
         switch self {
@@ -40,6 +41,7 @@ enum JOSEError: Error, CustomStringConvertible {
         case .signatureFailed: return "signature verification failed"
         case .claimFailed(_, let m), .expired(_, let m): return m
         case .noMatchingKey: return "no applicable key found in the JSON Web Key Set"
+        case .decryptionFailed: return "decryption operation failed"
         }
     }
 
