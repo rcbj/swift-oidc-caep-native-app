@@ -576,7 +576,7 @@ Pass `onEventReceived: nil` to turn it off. If it throws, `onError` gets the err
 
 Every event (a signed SET) is refused unless all of these hold:
 
-- **The signature** verifies against the transmitter's keys, uses one of the [signature algorithms](reference.md#signature-algorithms) (no HS*), and has `typ: secevent+jwt`.
+- **The signature** verifies against the transmitter's keys, uses one of the [signature algorithms](../docs/algorithms.md#signature-algorithms) (no HS*), and has `typ: secevent+jwt`.
 - **`iss`** is the transmitter.
 - **`aud`** is your stream's.
 - **`iat`** isn't in the future. There's no age limit by default, so events queued while nobody was polling are still acted on when the receiver catches up.
