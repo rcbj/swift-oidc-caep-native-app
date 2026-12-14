@@ -14,6 +14,11 @@ An OpenID Connect client library for **native macOS apps**, written in Swift. It
 
 The library product is `OIDCCAEPClient`. It needs macOS 13 or later and Swift 5.9 or later, and its only dependency is Apple's [swift-crypto](https://github.com/apple/swift-crypto). It also runs on Linux desktops (GNOME, KDE): sign-in goes through the default browser and a loopback redirect, and tokens stay in memory. The demo has a GTK version, packaged as an AppImage. See [Linux and macOS](linux.md) for every difference.
 
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](algorithms.md).
+
 ## Install
 
 The package is installed with Swift Package Manager.

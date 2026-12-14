@@ -10,6 +10,11 @@ It is the Swift port of the JavaScript library [oidc-caep-client](https://rcbj.g
 
 **New to the library?** [Building a native macOS app](native-app-guide.md) walks through it step by step: registering the app, the configuration file, sign-in, storage, calling APIs, CAEP events, sign-out and sandboxing. This page is the reference. The [DocC reference](https://rcbj.github.io/swift-oidc-caep-native-app/api/documentation/oidccaepclient/) documents every public symbol.
 
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](../docs/algorithms.md).
+
 ## Installing
 
 Add the package with Swift Package Manager:

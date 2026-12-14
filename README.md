@@ -11,6 +11,11 @@ An OpenID Connect client library for **native macOS apps** written in Swift, and
 | [`install`](install) | The Linux AppImage build (`install/appimage.sh`, or `install/appimage-docker.sh` without Swift installed). |
 | [`Documentation`](Documentation) | The integration guide and the API reference. |
 
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+
 ## Install
 
 In `Package.swift`:
