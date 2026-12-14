@@ -80,7 +80,7 @@ let package = Package(
 )
 ```
 
-`from: "0.1.0"` accepts every later version below 1.0.0. While the version is 0.x, a new minor version may change the API; use `.upToNextMinor(from: "0.1.0")` to stay on 0.1. The package needs macOS 13 or later and Swift 5.9 or later. Its only dependency is [swift-crypto](https://github.com/apple/swift-crypto), which is CryptoKit on Apple platforms.
+`from: "0.1.0"` accepts every later version below 1.0.0. While the version is 0.x, a new minor version may change the API; use `.upToNextMinor(from: "0.1.0")` to stay on 0.1. The package needs macOS 13 or later and Swift 5.9 or later. Its only package dependency is [swift-crypto](https://github.com/apple/swift-crypto), which is CryptoKit on Apple platforms. The signature algorithms CryptoKit lacks (ES256K, Ed448, ML-DSA, SLH-DSA and the composite ML-DSA algorithms) come from C code vendored in the package and compiled with it; see the reference's *Signature algorithms*.
 
 ## 3. Register the app at the identity provider
 
@@ -232,6 +232,15 @@ let client = try await OIDCClient.discover(
 
 **The DPoP key.** A key made in the **Secure Enclave** can be used to sign but never read out, not by the app and not by malware running as the user. Stolen access or refresh tokens are then useless on any other machine. Macs with Apple silicon or a T2 chip have one. What the Keychain holds for it is a handle only this Mac's Secure Enclave can use. The Secure Enclave creates ES256 keys only. Without it, `KeychainKeyStore` keeps a software key's private bytes in the Keychain: still sender-constrained, but the key could be copied along with the tokens.
 
+**Post-quantum DPoP keys are software keys.** The library signs DPoP proofs with every algorithm in `dpopAlgorithms`: the ES, PS and RS families, `EdDSA` (Ed25519), `ES256K`, ML-DSA-44/65/87, SLH-DSA-SHA2-128s and SLH-DSA-SHAKE-128s, and the ML-DSA composites. Only ES256 can live in the Secure Enclave. To use another algorithm, pass a store that makes software keys (`KeychainKeyStore`, `SoftwareKeyStore(store:)` over any `TokenStore`, or `MemoryKeyStore`) and the algorithm:
+
+```swift
+let client = try await configuration.makeClient(dpopKeyStore: KeychainKeyStore())
+// or: OIDCClientOptions(..., dpop: DPoPOptions(keyStore: KeychainKeyStore(), alg: "ML-DSA-65"))
+```
+
+The provider must list the algorithm in `dpop_signing_alg_values_supported` (otherwise `dpop_not_supported`). The private key then sits in the app's memory and in the Keychain, where code running as the app can read it: that is the trade-off of a post-quantum proof today. Ed448 DPoP keys are refused (`dpop_not_supported`) until iya-sts accepts them (rcbj/iya-sts#2708).
+
 **Keychain service names.** By default they are derived from the app's bundle identifier (`defaultKeychainService(_:)`: `<bundle id>.oidc-tokens` and `<bundle id>.oidc-dpop`), so two apps never share items. A binary with no bundle identifier (`swift run`) falls back to `oidc-caep-client.tokens` and `oidc-caep-client.dpop`. To choose them yourself:
 
 ```swift
@@ -293,6 +302,21 @@ if let account = await accounts.active, account.status == .tokensMissing {
     }
 }
 ```
+
+### Encrypted ID tokens and UserInfo
+
+The library can decrypt ID tokens and UserInfo responses that the provider encrypts to the app (JWE), including with ML-KEM and HPKE (X-Wing and the other post-quantum suites). The keys are the app's own software keys:
+
+```swift
+let key = try await JWEDecryptionKey.loadOrCreate(store: defaultTokenStore(), alg: "HPKE-10")   // X-Wing
+var options = OIDCClientOptions(/* ... */)
+options.encryption = JWEDecryptionOptions(keys: [key], idTokenEncryptedResponseAlg: "HPKE-10",
+                                          userinfoEncryptedResponseAlg: "HPKE-10")
+```
+
+Register what you chose with the provider: `OIDCClient.register` sends `options.encryption.registrationMetadata()` (the `jwks` with each key's public half, and the `*_encrypted_response_alg`/`_enc` members); for a client registered another way, add the same members to its registration. Register one key per alg: iya-sts uses the first registered key that fits the alg. On iya-sts the ML-KEM and HPKE algs need the realm's `keys.offerKemEncryption`.
+
+Once registered, an unencrypted ID token or UserInfo response is refused, as is an encrypted one when nothing was registered; the encrypted content must be a signed JWT, which is then verified as usual. Any decryption failure is `invalid_id_token` (or `invalid_userinfo`) with the message `decryption operation failed`. AES-CBC content encryption needs `allowCbc: true`. The algorithms are listed in the reference under "Encryption algorithms".
 
 ### Several accounts in one app
 
@@ -552,7 +576,7 @@ Pass `onEventReceived: nil` to turn it off. If it throws, `onError` gets the err
 
 Every event (a signed SET) is refused unless all of these hold:
 
-- **The signature** verifies against the transmitter's keys, uses an asymmetric algorithm, and has `typ: secevent+jwt`.
+- **The signature** verifies against the transmitter's keys, uses one of the [signature algorithms](../docs/algorithms.md#signature-algorithms) (no HS*), and has `typ: secevent+jwt`.
 - **`iss`** is the transmitter.
 - **`aud`** is your stream's.
 - **`iat`** isn't in the future. There's no age limit by default, so events queued while nobody was polling are still acted on when the receiver catches up.
@@ -616,7 +640,7 @@ Every error the library throws is an `OIDCError`. Match on `kind` and `code`, no
 | `kind` | When | Examples of `code` |
 |---|---|---|
 | `.oauth` | The provider answered with an OAuth error. `oauthErrorDescription` and `errorURI` hold the rest. | `login_required`, `consent_required`, `account_selection_required`, `invalid_grant`, `invalid_scope` |
-| `.validation` | A response, token or provider setting failed a check. | `state_missing`, `state_mismatch`, `state_reused`, `transaction_expired`, `issuer_mismatch`, `nonce_mismatch`, `invalid_id_token`, `acr_mismatch`, `account_mismatch`, `front_channel_token`, `insecure_endpoint`, `insecure_redirect_uri`, `pkce_not_supported`, `public_client_not_supported`, `dpop_downgrade` |
+| `.validation` | A response, token or provider setting failed a check. | `state_missing`, `state_mismatch`, `state_reused`, `transaction_expired`, `issuer_mismatch`, `nonce_mismatch`, `invalid_id_token`, `acr_mismatch`, `account_mismatch`, `front_channel_token`, `insecure_endpoint`, `insecure_redirect_uri`, `pkce_not_supported`, `public_client_not_supported`, `dpop_downgrade`, `dpop_not_supported` (the DPoP algorithm is not one the provider or the key store supports, or is Ed448), `encryption_not_supported` (the provider does not list the registered encryption alg or enc), `invalid_userinfo` |
 | `.setValidation` | A security event was refused. Reported to `onError`. | `invalid_request`, `invalid_key`, `invalid_issuer`, `invalid_audience` |
 | `.ssf` | The transmitter can't be used as configured, or a stream call failed. | `insecure_endpoint`, `untrusted_endpoint`, `verification_timeout`, `handler_failed`, `http_error` |
 | `.general` | Everything else. | `user_cancelled`, `web_authentication_failed`, `network_error`, `http_error`, `keychain_error`, `secure_enclave_unavailable`, `no_tokens`, `not_active`, `too_many_accounts`, `invalid_argument` |

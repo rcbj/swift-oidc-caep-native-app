@@ -3,11 +3,11 @@
 #
 # Runs the library's test suite, and builds the library and the demo app for macOS.
 #
-#   linux   `docker build --target test .` in the Swift 6.1 image: the XCTest suite against the strict
+#   linux   `docker build --target test .` in the Swift 6.1 image: the XCTest suite, then the C symbol-prefix check, against the strict
 #           in-memory OpenID Provider and SSF transmitter in Tests/OIDCCAEPClientTests. Everything but the
 #           Apple-only pieces (ASWebAuthenticationSession, Keychain, Secure Enclave) is covered here.
-#   macos   `swift test`, then a debug build of the SwiftUI demo package (Demo/) and its app bundle
-#           (Demo/scripts/build-app.sh), which also compiles the library with the Apple-only pieces. The
+#   macos   `swift test` and the C symbol-prefix check (scripts/check-c-symbols.sh), then a debug
+#           build of the SwiftUI demo package (Demo/) and its app bundle (Demo/scripts/build-app.sh), which also compiles the library with the Apple-only pieces. The
 #           demo depends on the library by path, so a change to the library's API that breaks the demo
 #           fails here. Both build directories are cached between runs.
 #
@@ -69,6 +69,11 @@ jobs:
 
       - name: Test the library
         run: swift test
+
+      # Every global symbol of the vendored C target (Mach-O objects here, ELF in the Linux job)
+      # must carry the oidccaep_ prefix, so apps linking libsecp256k1 / OpenSSL / SHA-3 do not clash.
+      - name: Check the C target's exported symbols
+        run: scripts/check-c-symbols.sh .build debug
 
       # Debug: CI proves the demo builds and bundles; nobody runs this binary.
       # This also compiles the library a second way, with the Apple-only pieces.

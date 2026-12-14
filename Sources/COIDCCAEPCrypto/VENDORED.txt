@@ -1,0 +1,69 @@
+COIDCCAEPCrypto: vendored C code
+================================
+
+Cryptography CryptoKit / swift-crypto does not provide on every platform this package
+supports (macOS 13+, Linux): signing and verification with ML-DSA-44/65/87 (CryptoKit has only
+ML-DSA-65/87, from macOS 26), SLH-DSA, Ed448 and ECDSA on secp256k1 (DPoP proofs and JWS
+verification), and, for JWE decryption, ML-KEM-512/768/1024 (CryptoKit has ML-KEM-768/1024 and
+X-Wing only from macOS 26), X448, SHA3-256 and KMAC256.
+
+TEMPORARY. This target exists only because CryptoKit / swift-crypto do not yet provide every
+algorithm the library must sign, verify or decrypt with on the platforms it supports. Today:
+ML-DSA-44 and ML-KEM-512 are missing, ML-DSA-65/87, ML-KEM-768/1024 and X-Wing exist only from
+macOS 26, and there is no SLH-DSA, no Ed448, no X448, no secp256k1 and no KMAC. Once CryptoKit /
+swift-crypto cover all of them on every supported macOS version, the library moves to the
+platform implementations and this whole target (vendor/, prefixed/, the glue and the
+hand-written Ed448 code) is removed.
+
+vendor/ is a copy of upstream files, unmodified. Refresh it with scripts/vendor-c-crypto.sh
+(the pins below are in that script); do not edit it by hand. Everything outside vendor/
+(oidccaep_*.c, include/, config/, shim/, prefixed/) is this repository's code, MIT.
+
+Symbols are prefixed: every global symbol this target exports starts with oidccaep_, so an
+app that also links libsecp256k1, a static OpenSSL, or an SLH-DSA / SHA-3 library gets no
+duplicate-symbol errors and no cross-binding. SwiftPM never compiles vendor/ directly
+(Package.swift excludes it). mldsa-native and mlkem-native use their own namespace macros (below); for the
+others, scripts/gen-c-prefix.sh compiles the vendored .c files, lists the global symbols
+they define with nm, and writes
+- config/oidccaep_prefix.h: `#define <name> oidccaep_<name>` for each of them, and
+- prefixed/<library>_<file>.c: one wrapper per vendored .c file that includes the prefix
+  header and then the vendored file, unchanged.
+The glue files that call vendored code (oidccaep_ed448.c, oidccaep_secp256k1.c,
+oidccaep_slhdsa.c) include the prefix header first. scripts/vendor-c-crypto.sh runs
+gen-c-prefix.sh after every refresh. scripts/check-c-symbols.sh (run by the Linux unit suite
+and the macOS CI job) lists the built objects' global symbols with nm and fails if any lacks
+the prefix.
+
+| Directory              | Upstream                                  | Version                                    | Licence                         |
+|------------------------|-------------------------------------------|--------------------------------------------|---------------------------------|
+| vendor/mldsa-native    | github.com/pq-code-package/mldsa-native   | v2.1.0 (c9999d77599a9f0f0281ad745ad59a83f177b22c) | Apache-2.0 OR ISC OR MIT  |
+| vendor/mlkem-native    | github.com/pq-code-package/mlkem-native   | v2.1.0 (4d69d6b0358e678e3a694ea1bb8404a41770f68e) | Apache-2.0 OR ISC OR MIT  |
+| vendor/slhdsa-c        | github.com/pq-code-package/slhdsa-c       | 4d41884ab277ad7511fdc54123744a565b79b9a1 (no releases yet) | Apache-2.0 OR ISC OR MIT |
+| vendor/secp256k1       | github.com/bitcoin-core/secp256k1         | v0.8.0 (6e2c8bc4ecdc6e71dbe7a368f360d8d453ce435d) | MIT                       |
+| vendor/openssl         | github.com/openssl/openssl (crypto/ec/curve448, include/internal/{constant_time,numbers}.h) | openssl-3.5.10 (938b2b47eb2a7c2d12fd0f23aa14b560249883ca) | Apache-2.0 |
+
+Each directory carries its project's licence file (LICENSE, COPYING, LICENSE.txt).
+
+How each is built
+- mldsa-native: oidccaep_mldsa.c includes mldsa_native.c three times (its "monolithic
+  multi-level" build) with config/oidccaep_mldsa_config.h: key generation from a seed,
+  signing (internal API with the hedged 32-octet randomness passed in, pure ML-DSA with a
+  context) and verification, portable C back end, public symbols prefixed
+  oidccaep_mldsa44/65/87_. The expanded private key exists only during one signature and is
+  zeroed.
+- mlkem-native: oidccaep_mlkem.c includes mlkem_native.c three times the same way with
+  config/oidccaep_mlkem_config.h: deterministic key generation from the 64-octet d || z seed,
+  decapsulation, and encapsulation (used by the tests' encryptor), portable C back end,
+  public symbols prefixed oidccaep_mlkem512/768/1024_, internal functions static.
+- slhdsa-c: its .c files compiled as they are (through prefixed/); oidccaep_slhdsa.c calls slh_keygen_internal,
+  slh_sign and slh_verify, its SHAKE256 (also used for Ed448 and the ML-DSA-87-Ed448 composite
+  pre-hash) and its SHA-3 (SHA3-256 for the hybrid KEM combiners), and builds KMAC256
+  (NIST SP 800-185, for the ML-KEM JWE KDF) on its Keccak-f[1600] permutation.
+- libsecp256k1: secp256k1.c and the precomputed tables compiled as they are (through
+  prefixed/), default settings; oidccaep_secp256k1.c uses the static context for verification and a
+  randomized signing context (RFC 6979 nonces) for ES256K DPoP proofs.
+- OpenSSL curve448: the field, scalar and point code compiled as it is (through prefixed/), against the small
+  stand-ins for OpenSSL headers in shim/. eddsa.c (which hashes through OpenSSL's EVP) is not
+  vendored; oidccaep_ed448.c is the RFC 8032 section 5.2.6 signing and 5.2.7 verification over
+  those functions, and X448 (RFC 7748) through curve448's ossl_x448_int,
+  tested against RFC 8032 section 7.4's Ed448 vectors (Tests/OIDCCAEPClientTests/Ed448RFC8032Tests.swift).

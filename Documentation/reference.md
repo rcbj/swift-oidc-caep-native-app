@@ -30,6 +30,10 @@ In Xcode: **File → Add Package Dependencies…**, the same URL, and the **OIDC
 
 **Versions** are semantic-version tags. `from: "0.1.0"` takes every later version below 1.0.0; while the version is 0.x a minor version may change the API, so `.upToNextMinor(from: "0.1.0")` stays on 0.1. For a reproducible build, commit `Package.resolved`.
 
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](../docs/algorithms.md).
+
 ## Security features
 
 These follow RFC 9700 (the OAuth 2.0 Security Best Current Practice), RFC 8252 (OAuth 2.0 for Native Apps) and OpenID Connect Core.
@@ -52,7 +56,7 @@ These follow RFC 9700 (the OAuth 2.0 Security Best Current Practice), RFC 8252 (
 | **Refresh tokens** | Rotation is handled. Concurrent refreshes of one key are merged into one request, so rotation stays safe. With DPoP, refresh tokens are sender-constrained, as RFC 9700 §2.2.2 recommends for public clients. A refreshed ID token must keep the original `iss`, `sub`, `aud` and `azp` (OIDC Core §12.2). A deletion waits for a refresh in flight, so revoked tokens are never written back. |
 | **Logout** | RP-Initiated Logout with its own single-use, expiring `state`, checked on return (`completeEndSession`, or `endSession(using:request:)` in the browser). `TokenManager.delete(_:revoke: true)` and `AccountManager.signOut` revoke the tokens (RFC 7009); `createEndSessionRequest` alone does not. |
 | **Token storage** | Tokens are cached in the platform's secure storage when it has one, otherwise in memory: `defaultTokenStore()` is `KeychainTokenStore` on Apple platforms (the login keychain by default; with `useDataProtectionKeychain`, the data protection keychain and `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`), and `MemoryTokenStore` elsewhere. A token set's `claims` come only from a validated ID token; a stored record without them is never filled in by decoding the ID token. `AccountManager` logs a warning when tokens go to persistent storage without DPoP. |
-| **UserInfo** | The response `sub` must equal the ID token's: `expectedSub`, or by default the token set's ID token `sub` (OIDC Core §5.3.2). A signed UserInfo response is verified with an asymmetric algorithm (`userinfoSignedResponseAlg` pins one). |
+| **UserInfo** | The response `sub` must equal the ID token's: `expectedSub`, or by default the token set's ID token `sub` (OIDC Core §5.3.2). A signed UserInfo response is verified with an asymmetric algorithm (`userinfoSignedResponseAlg` pins one; see [Signature algorithms](../docs/algorithms.md#signature-algorithms)). |
 
 **Not included:**
 
@@ -237,7 +241,7 @@ Every handler receives a `SecurityEvent`: `type`, `name`, `payload`, `subject`, 
 
 **SET validation.** Every SET must meet all of the following, or it is rejected:
 
-- It is a compact JWS with `typ` `secevent+jwt` (`requireTyp`), signed with an asymmetric algorithm.
+- It is a compact JWS with `typ` `secevent+jwt` (`requireTyp`), signed with one of the asymmetric algorithms under [Signature algorithms](../docs/algorithms.md#signature-algorithms).
 - Its signature verifies against the transmitter's JWKS.
 - `iss` matches the transmitter.
 - `aud` matches the stream's `aud` (or the `audience` option). If neither exists, the check fails closed.
@@ -287,7 +291,7 @@ These are the `OIDCClientOptions`:
 | `par` | `.auto` |
 | `dpop` | `nil` (off); `DPoPOptions(keyStore:alg:key:)`, whose `keyStore` defaults to `MemoryKeyStore()` |
 | `requireDPoP` | `nil`: true when `dpop` is set |
-| `userinfoSignedResponseAlg` | `nil`: any asymmetric algorithm |
+| `userinfoSignedResponseAlg` | `nil`: any algorithm under [Signature algorithms](../docs/algorithms.md#signature-algorithms) |
 | `transactionStore` | `MemoryTransactionStore()` |
 | `transactionTTL` | 600 s |
 | `maxIDTokenAge` | 600 s (0: no limit) |
@@ -395,8 +399,8 @@ swift test                                                                  # on
 docker run --rm -v "$PWD":/pkg -w /pkg swift:6.1-noble swift test           # on Linux
 ```
 
-The tests run against a strict in-memory OpenID Provider and SSF transmitter, injected as the library's `HTTPTransport`.
+The tests run against a strict in-memory OpenID Provider and SSF transmitter, injected as the library's `HTTPTransport`. `SignatureVectorTests` runs every JWS signature iya-sts can make, from the interop vectors in `Tests/OIDCCAEPClientTests/Fixtures/sig-interop-vectors`, through the SET receiver and the signed UserInfo response, and fails if an algorithm on the allow-list has no vector that verifies.
 
 ## License
 
-MIT © 2026 Iya CyberSecurity Solutions, LLC.
+MIT © 2026 Iya CyberSecurity Solutions, LLC. The vendored C code in `Sources/COIDCCAEPCrypto/vendor` keeps its own licences: mldsa-native and slhdsa-c (Apache-2.0 OR ISC OR MIT), libsecp256k1 (MIT), OpenSSL's curve448 (Apache-2.0).

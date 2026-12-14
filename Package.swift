@@ -14,13 +14,33 @@ let package = Package(
     ],
     dependencies: [
         // Apple's swift-crypto: CryptoKit's API on every platform (it re-exports CryptoKit on Apple
-        // platforms), plus _CryptoExtras for RSA signature verification.
+        // platforms), plus _CryptoExtras for RSA signing, verification and RSA-OAEP / AES-CBC decryption.
         .package(url: "https://github.com/apple/swift-crypto.git", "3.8.0"..<"6.0.0"),
     ],
     targets: [
+        // Algorithms CryptoKit / swift-crypto do not offer on macOS 13 and Linux: ML-DSA, SLH-DSA, Ed448,
+        // secp256k1 (signing and verification), ML-KEM, X448, SHA3-256 and KMAC256 (JWE decryption),
+        // from vendored C libraries (see its VENDORED.txt).
+        // Temporary: removed once CryptoKit / swift-crypto provide all of them on the supported macOS versions.
+        .target(
+            name: "COIDCCAEPCrypto",
+            exclude: [
+                "VENDORED.txt",
+                // Never compiled directly: mldsa-native through oidccaep_mldsa.c (its own namespace
+                // prefix), everything else through the generated wrappers in prefixed/, which rename
+                // every exported symbol to oidccaep_* (scripts/gen-c-prefix.sh).
+                "vendor",
+            ],
+            cSettings: [
+                .headerSearchPath("config"),
+                .headerSearchPath("shim"),
+                .headerSearchPath("vendor/openssl/include"),
+            ]
+        ),
         .target(
             name: "OIDCCAEPClient",
             dependencies: [
+                "COIDCCAEPCrypto",
                 .product(name: "Crypto", package: "swift-crypto"),
                 .product(name: "_CryptoExtras", package: "swift-crypto"),
             ]
@@ -31,7 +51,11 @@ let package = Package(
                 "OIDCCAEPClient",
                 .product(name: "Crypto", package: "swift-crypto"),
                 .product(name: "_CryptoExtras", package: "swift-crypto"),
-            ]
+                // Ed448RFC8032Tests calls the C verifier directly as well as through the library.
+                "COIDCCAEPCrypto",
+            ],
+            // The signature interop vectors, read from disk by SignatureVectorTests.
+            exclude: ["Fixtures"]
         ),
     ]
 )

@@ -12,7 +12,7 @@ An OpenID Connect client library for **native macOS apps**, written in Swift. It
 - **Several accounts:** several people signed in to one app, with one active account.
 - **CAEP:** subscribing to the identity provider's Shared Signals stream, with one handler per CAEP event and a hook for your own logic. `CAEPEnabled` defaults to true. Set it to false to turn off CAEP and RISC: the receiver is not started, and `ssf.read` and `ssf.manage` are left out of the authorization request, so the app can sign in at an identity provider that does not implement Shared Signals.
 
-The library product is `OIDCCAEPClient`. It needs macOS 13 or later and Swift 5.9 or later, and its only dependency is Apple's [swift-crypto](https://github.com/apple/swift-crypto). It also runs on Linux desktops (GNOME, KDE): sign-in goes through the default browser and a loopback redirect, and tokens stay in memory. The demo has a GTK version, packaged as an AppImage. See [Linux and macOS](linux.md) for every difference.
+The library product is `OIDCCAEPClient`. It needs macOS 13 or later and Swift 5.9 or later, and its only package dependency is Apple's [swift-crypto](https://github.com/apple/swift-crypto). See [Signature algorithms](algorithms.md#signature-algorithms) for what it verifies. It also runs on Linux desktops (GNOME, KDE): sign-in goes through the default browser and a loopback redirect, and tokens stay in memory. The demo has a GTK version, packaged as an AppImage. See [Linux and macOS](linux.md) for every difference.
 
 ## Install
 
@@ -111,3 +111,7 @@ try await caep.start(catchUp: true)
 `audit` and `requireStepUp()` stand for your app's own code. Registering a handler for an event type adds to what runs; `removeHandlers(for: CAEP.sessionRevoked)` removes them again. `onEvent(_:_:)` handles any other type, such as the RISC events in `RISC`. The [guide](native-app-guide.md#9-receive-caep-events) wires a receiver to the active account and suggests a reaction for each event, and the [reference](reference.md#caep-one-handler-per-event) lists every handler and its payload fields.
 
 MIT licensed. © 2026 Iya CyberSecurity Solutions, LLC.
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](algorithms.md).

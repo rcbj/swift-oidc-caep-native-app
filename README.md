@@ -7,6 +7,7 @@ An OpenID Connect client library for **native macOS apps** written in Swift, and
 | Path | |
 |---|---|
 | [`Sources/OIDCCAEPClient`](Sources/OIDCCAEPClient) | The library: the `OIDCCAEPClient` product of this Swift package. |
+| [`Sources/COIDCCAEPCrypto`](Sources/COIDCCAEPCrypto) | Vendored C verification for the signature algorithms CryptoKit lacks (ES256K, Ed448, ML-DSA, SLH-DSA); see its `VENDORED.txt`. |
 | [`Demo`](Demo) | The demo app, a package of its own that depends on the library as any app would: SwiftUI on macOS, GTK 4 on Linux. |
 | [`install`](install) | The Linux AppImage build (`install/appimage.sh`, or `install/appimage-docker.sh` without Swift installed). |
 | [`Documentation`](Documentation) | The integration guide and the API reference. |
@@ -42,6 +43,8 @@ try await accounts.signIn(using: SystemWebAuthenticator())         // the system
 let tokens = try await accounts.getTokenSet()                      // refreshed when due
 ```
 
+Every JWS algorithm iya-sts signs is verified except HS*; see [Signature algorithms](docs/algorithms.md#signature-algorithms).
+
 See [Building a native macOS app](Documentation/native-app-guide.md) for the walkthrough and the [API reference](Documentation/reference.md) for every option.
 
 ## Run the demo
@@ -61,6 +64,10 @@ install/appimage-docker.sh                 # builds dist/CAEP_Demo-0.1.0-x86_64.
 ```
 
 [Linux and macOS](docs/linux.md) lists every difference between the two, including TLS trust settings for a provider with a private CA (`TrustedCertificates`, `InsecureSkipTLSVerification`).
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
 
 ## Develop
 

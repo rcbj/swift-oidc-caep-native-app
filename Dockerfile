@@ -10,4 +10,5 @@
 FROM swift:6.1-noble AS test
 WORKDIR /src
 COPY . .
-RUN swift test
+# Then: every global symbol of the vendored C target carries the oidccaep_ prefix.
+RUN swift test && scripts/check-c-symbols.sh .build debug
