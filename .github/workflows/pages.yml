@@ -76,6 +76,14 @@ jobs:
       - name: Check out
         uses: actions/checkout@v7
 
+      # jwt-kit 5.9 needs the Swift 6.2 toolchain, which is Xcode 26; the image's default Xcode may be older.
+      - name: Select Xcode 26
+        run: |
+          set -euo pipefail
+          xcode="$(ls -d /Applications/Xcode_26*.app | sort -V | tail -n 1)"
+          echo "Using ${xcode}"
+          sudo xcode-select -s "${xcode}/Contents/Developer"
+
       - name: Build the documentation archive
         run: |
           set -euo pipefail

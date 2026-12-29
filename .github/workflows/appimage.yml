@@ -20,7 +20,7 @@ jobs:
     # Ubuntu 22.04 pins the glibc the AppImage is linked against, so the
     # artifact runs on Ubuntu 22.04 and newer. The official Swift image for it
     # carries the toolchain.
-    container: swift:6.1-jammy
+    container: swift:6.2-jammy
     steps:
       - uses: actions/checkout@v7
       - name: Install build tools

@@ -6,7 +6,7 @@ An OpenID Connect client library for **native macOS apps**, in Swift, configured
 - caching tokens in the Keychain and refreshing them before they expire;
 - subscribing to **CAEP** events through the OpenID Shared Signals Framework, with **one handler per CAEP event**.
 
-It is the Swift port of the JavaScript library [oidc-caep-client](https://rcbj.github.io/oidc-caep-client/), and keeps its names where Swift allows. It needs macOS 13 or later and Swift 5.9 or later. Its only dependency is Apple's [swift-crypto](https://github.com/apple/swift-crypto), which is CryptoKit on Apple platforms. The core also builds on Linux, without the Keychain, Secure Enclave and browser parts.
+It is the Swift port of the JavaScript library [oidc-caep-client](https://rcbj.github.io/oidc-caep-client/), and keeps its names where Swift allows. It needs macOS 13 or later and the Swift 6.2 toolchain (Xcode 26) or later. Its dependencies are Apple's [swift-crypto](https://github.com/apple/swift-crypto), which is CryptoKit on Apple platforms, and Vapor's [jwt-kit](https://github.com/vapor/jwt-kit) (MIT), which parses and verifies the JWS of the classical algorithms. The core also builds on Linux, without the Keychain, Secure Enclave and browser parts.
 
 **New to the library?** [Building a native macOS app](native-app-guide.md) walks through it step by step: registering the app, the configuration file, sign-in, storage, calling APIs, CAEP events, sign-out and sandboxing. This page is the reference. The [DocC reference](https://rcbj.github.io/swift-oidc-caep-native-app/api/documentation/oidccaepclient/) documents every public symbol.
 
@@ -396,7 +396,7 @@ Your own stores implement `TokenStore`, `DPoPKeyStore` or `TransactionStore`; yo
 
 ```sh
 swift test                                                                  # on macOS
-docker run --rm -v "$PWD":/pkg -w /pkg swift:6.1-noble swift test           # on Linux
+docker run --rm -v "$PWD":/pkg -w /pkg swift:6.2-noble swift test           # on Linux
 ```
 
 The tests run against a strict in-memory OpenID Provider and SSF transmitter, injected as the library's `HTTPTransport`. `SignatureVectorTests` runs every JWS signature iya-sts can make, from the interop vectors in `Tests/OIDCCAEPClientTests/Fixtures/sig-interop-vectors`, through the SET receiver and the signed UserInfo response, and fails if an algorithm on the allow-list has no vector that verifies.

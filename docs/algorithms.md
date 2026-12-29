@@ -4,6 +4,21 @@ title: Signature and encryption algorithms
 
 # Signature and encryption algorithms
 
+## Who performs each algorithm
+
+Every algorithm has one provider, named in one table in the code (`Sources/OIDCCAEPClient/JOSE/Providers.swift`):
+
+- **`standard`**: Vapor's [jwt-kit](https://github.com/vapor/jwt-kit) 5.9.2 or later (MIT), a maintained JOSE library. It splits the token, decodes the protected header, imports the JWK and verifies the signature.
+- **`iya`**: this library's own code, for what jwt-kit does not provide on macOS 13 and Linux. Each such row names the release it waits for, and moving it is a change of that one row.
+
+| Use | `standard` (jwt-kit) | `iya` (this library) |
+|---|---|---|
+| JWS verification | `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, `EdDSA` with an Ed25519 key | `EdDSA` with an Ed448 key, `Ed25519` (RFC 9864 name), `ES256K`, `ML-DSA-44/65/87` (jwt-kit's ML-DSA needs macOS 26 and has no ML-DSA-44), `SLH-DSA-*`, every composite |
+| JWS signing (DPoP) | none | every algorithm: signers include the Secure Enclave key and an app's own `JWSSigner`, which jwt-kit cannot sign with; the classical ones use swift-crypto |
+| JWE decryption | none | every `alg` and `enc`: jwt-kit has no JWE |
+
+What stays above both providers, the same for every algorithm: the allow-list (`none` and `HS*` are on none), `crit` and `b64` refused, the key chosen by `kid` from the provider's JWKS only and matched to the `alg`, RSA keys of 2048 bits or more (checked before jwt-kit sees the key), and one check of the claims after the signature, with the same errors and messages whichever provider verified it.
+
 ## Signature algorithms
 
 ### Verified
@@ -58,8 +73,8 @@ The library verifies JWS signatures on **ID Tokens**, **signed UserInfo response
   | `ML-DSA-87-Ed448` | SHAKE256, 114-octet output |
   | any other | SHA-256 |
 
-- **Runtime**: macOS 13 or later, or Linux, with Swift 5.9 or later. Every algorithm works on every supported platform.
-  - RSA, P-256/384/521 and Ed25519 use [swift-crypto](https://github.com/apple/swift-crypto) 3.8 up to 6.0 (Apache-2.0), which is CryptoKit on Apple platforms.
+- **Runtime**: macOS 13 or later, or Linux, with the Swift 6.2 toolchain (Xcode 26) or later. Every algorithm works on every supported platform.
+  - RS*, PS*, ES256/384/512 and EdDSA with Ed25519 are verified by [jwt-kit](https://github.com/vapor/jwt-kit) 5.9.2 up to 6.0 (MIT), over [swift-crypto](https://github.com/apple/swift-crypto) 4.1 up to 6.0 (Apache-2.0), which is CryptoKit on Apple platforms. DPoP signing and JWE use swift-crypto directly.
   - CryptoKit's ML-DSA needs macOS 26 and has only ML-DSA-65 and ML-DSA-87. It has no SLH-DSA, Ed448 or secp256k1. Its ML-KEM-768/1024 and X-Wing also need macOS 26, and it has no ML-KEM-512 and no X448.
   - Those algorithms (for verification, DPoP signing and JWE decryption) come from C code vendored in the `COIDCCAEPCrypto` target and compiled with the package:
     - [mldsa-native](https://github.com/pq-code-package/mldsa-native) v2.1.0 (Apache-2.0 OR ISC OR MIT)

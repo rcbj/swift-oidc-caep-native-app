@@ -9,7 +9,7 @@ import XCTest
 ///
 /// Skipped unless `IYA_STS_LIVE_PLIST` names an `OIDCConfiguration.plist`. `scripts/live_iya_sts.py` starts a
 /// fresh iya-sts, registers the client, writes that plist (its `TrustedCertificates` is the root of the chain
-/// iya-sts publishes at `GET /tls/server-certificate`) and runs this test in the `swift:6.1-noble` container.
+/// iya-sts publishes at `GET /tls/server-certificate`) and runs this test in the `swift:6.2-noble` container.
 ///
 /// Everything is the library's own: ``OIDCAppConfiguration`` and its TLS trust, ``OIDCClient`` (PAR, PKCE,
 /// DPoP), ``AccountManager``, ``LoopbackWebAuthenticator`` listening on the plist's loopback redirect URI, and

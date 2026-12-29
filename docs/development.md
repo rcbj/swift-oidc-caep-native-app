@@ -18,7 +18,7 @@ On Linux, or anywhere with Docker:
 docker build --target test .
 ```
 
-That stage is the Swift 6.1 image. There is no container demo, so `docker build .` runs the tests as well.
+That stage is the Swift 6.2 image. There is no container demo, so `docker build .` runs the tests as well.
 
 The 45 XCTest tests in `Tests/OIDCCAEPClientTests` run against a strict in-memory OpenID Provider and SSF transmitter (`StubOP.swift`), injected as the library's `HTTPTransport`. The stub enforces public clients, PKCE, PAR and DPoP (proof signature, `htm`/`htu`/`ath`, key binding and nonces). The suite covers:
 
@@ -51,8 +51,8 @@ open "$(find .build/docc -name OIDCCAEPClient.doccarchive -type d | head -n 1)" 
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| [`tests.yml`](https://github.com/rcbj/swift-oidc-caep-native-app/blob/main/.github/workflows/tests.yml) | every push to `main` and `develop`, and pull requests | `docker build --target test` on Linux (Swift 6.1); on macOS `swift test` and a debug build of the demo app bundle (`Demo/scripts/build-app.sh`), with the build directories cached |
-| [`appimage.yml`](https://github.com/rcbj/swift-oidc-caep-native-app/blob/main/.github/workflows/appimage.yml) | every push and pull request | builds the Linux demo's AppImage (`install/appimage.sh`) in the Swift 6.1 Ubuntu 22.04 image and uploads it as the `caep-demo-x86_64` artifact |
+| [`tests.yml`](https://github.com/rcbj/swift-oidc-caep-native-app/blob/main/.github/workflows/tests.yml) | every push to `main` and `develop`, and pull requests | `docker build --target test` on Linux (Swift 6.2); on macOS `swift test` and a debug build of the demo app bundle (`Demo/scripts/build-app.sh`), with the build directories cached |
+| [`appimage.yml`](https://github.com/rcbj/swift-oidc-caep-native-app/blob/main/.github/workflows/appimage.yml) | every push and pull request | builds the Linux demo's AppImage (`install/appimage.sh`) in the Swift 6.2 Ubuntu 22.04 image and uploads it as the `caep-demo-x86_64` artifact |
 | [`pages.yml`](https://github.com/rcbj/swift-oidc-caep-native-app/blob/main/.github/workflows/pages.yml) | pushes to `main` that change the docs or the library's source, and on demand | builds this site, generates the DocC reference on a macOS runner, and deploys both to GitHub Pages |
 
 GitHub Pages for a private repository needs a paid GitHub plan. Before the first run, Pages must be set to build from GitHub Actions; the workflow's header says how.

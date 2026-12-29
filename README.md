@@ -73,7 +73,7 @@ What this library verifies, what it signs, and what it encrypts or decrypts is i
 
 ```sh
 swift test                                                                    # macOS
-docker run --rm -v "$PWD":/pkg -w /pkg swift:6.1-noble swift test             # Linux
+docker run --rm -v "$PWD":/pkg -w /pkg swift:6.2-noble swift test             # Linux
 python3 scripts/live_iya_sts.py                                               # live, against a fresh iya-sts
 ```
 

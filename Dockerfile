@@ -7,7 +7,7 @@
 #   docker build --target test .
 # The macOS job stays `swift test` on macos-15. The Apple-only types do not compile here.
 
-FROM swift:6.1-noble AS test
+FROM swift:6.2-noble AS test
 WORKDIR /src
 COPY . .
 # Then: every global symbol of the vendored C target carries the oidccaep_ prefix.
