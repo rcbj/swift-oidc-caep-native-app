@@ -1,4 +1,4 @@
-// swift-tools-version:5.9
+// swift-tools-version:6.2
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 //
@@ -63,5 +63,8 @@ let package = Package(
             // The signature interop vectors, read from disk by SignatureVectorTests.
             exclude: ["Fixtures"]
         ),
-    ]
+    ],
+    // The 6.2 manifest is for jwt-kit (see above): Swift 6.0 and 6.1 toolchains skip this release rather than
+    // fail to resolve it. The sources stay in the Swift 5 language mode they are written in.
+    swiftLanguageModes: [.v5]
 )

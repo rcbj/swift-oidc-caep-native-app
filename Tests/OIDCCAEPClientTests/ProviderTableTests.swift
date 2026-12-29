@@ -165,6 +165,31 @@ final class ProviderTableTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(jweMutated, 2)
     }
 
+    /// A `kid` that is present must be a string, on a `standard` row and an `iya` row alike; the same token
+    /// with a string `kid` verifies.
+    func testANonStringKidIsRefusedOnBothRoutes() async throws {
+        let issuer = "https://sts.example.test/realms/interop", audience = "https://receiver.example.test/ssf"
+        let claims: JSONObject = ["iss": .string(issuer), "aud": .string(audience), "iat": 1797033600, "jti": "kid-type",
+                                  "events": [CAEP.sessionRevoked: ["event_timestamp": 1797033600]]]
+        for alg in ["ES256", "ML-DSA-65"] {
+            let signer = try SoftwareSigner.generate(alg: alg)
+            var jwk = signer.publicJWK
+            jwk["kid"] = "k1"
+            XCTAssertEqual(jwsVerificationProvider(alg: alg, jwk: jwk), alg == "ES256" ? .standard : .iya)
+            let jwks: JSONObject = ["keys": [.object(jwk)]]
+            let good = try signJWS(header: ["typ": "secevent+jwt", "kid": "k1"], claims: claims, signer: signer)
+            let accepted = await receiverVerdict(token: good, jwks: jwks, issuer: issuer, audience: audience,
+                                                 now: Date(timeIntervalSince1970: 1797033600))
+            XCTAssertNil(accepted, "\(alg): \(String(describing: accepted))")
+            for kid: JSONValue in [5, true, ["k1"], ["kid": "k1"]] {
+                let bad = try signJWS(header: ["typ": "secevent+jwt", "kid": kid], claims: claims, signer: signer)
+                let refused = await receiverVerdict(token: bad, jwks: jwks, issuer: issuer, audience: audience,
+                                                    now: Date(timeIntervalSince1970: 1797033600))
+                XCTAssertNotNil(refused, "\(alg): kid \(kid) was accepted")
+            }
+        }
+    }
+
     /// The SET receiver's verdict, as in SignatureVectorTests.
     private func receiverVerdict(_ v: SignatureVector) async -> OIDCError? {
         await receiverVerdict(token: v.token, jwks: v.jwks, issuer: v.issuer, audience: v.audience, now: v.iat)

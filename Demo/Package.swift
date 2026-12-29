@@ -5,7 +5,7 @@
 // The CAEP demo, built on OIDCCAEPClient. It is a package of its own and depends on the library by path, the
 // way another app depends on it by URL:
 //
-//     .package(url: "https://github.com/rcbj/swift-oidc-caep-native-app.git", from: "0.1.0")
+//     .package(url: "https://github.com/rcbj/swift-oidc-caep-native-app.git", from: "0.2.0")
 //
 // One app, two front ends over the same model (DemoModel.swift):
 //   macOS   SwiftUI (CAEPDemoApp.swift and the views beside it).

@@ -2,7 +2,7 @@
 
 An OpenID Connect client for native macOS applications, and a CAEP receiver. The Swift package product is `OIDCCAEPClient`. The client is public: Authorization Code with PKCE in the system browser, PAR, and DPoP. It is the native counterpart of [oidc-caep-client](https://github.com/rcbj/oidc-caep-client). It is related to the Node, JavaScript, and TypeScript client libraries and is not one of them.
 
-macOS 13 or later (`Package.swift` declares `.macOS(.v13)`). Swift tools 5.9 in the manifest, but the Swift 6.2 toolchain is required (jwt-kit 5.9's manifest is 6.2); CI selects Xcode 26 on macOS. The Linux unit suite is `docker build --target test .` (`swift:6.2-noble`). There is no npm package.
+macOS 13 or later (`Package.swift` declares `.macOS(.v13)`). Swift tools 6.2 since 0.2 (jwt-kit 5.9's manifest is 6.2, so older toolchains skip the release instead of failing to resolve it), with the sources in the Swift 5 language mode (`swiftLanguageModes: [.v5]`); CI selects Xcode 26 on macOS. The Linux unit suite is `docker build --target test .` (`swift:6.2-noble`). There is no npm package.
 
 Documentation: <https://rcbj.github.io/swift-oidc-caep-native-app/>. The license is the MIT License in `LICENSE`. `Package.swift` carries `SPDX-License-Identifier: MIT`. The Business Source License used by iya-sts does not apply here.
 
@@ -36,7 +36,7 @@ In `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/rcbj/swift-oidc-caep-native-app.git", from: "0.1.0"),
+    .package(url: "https://github.com/rcbj/swift-oidc-caep-native-app.git", from: "0.2.0"),
 ],
 targets: [
     .target(name: "MyApp", dependencies: [
@@ -55,7 +55,7 @@ try await accounts.signIn(using: SystemWebAuthenticator())
 let tokens = try await accounts.getTokenSet()
 ```
 
-Settings live in `OIDCConfiguration.plist`: the provider metadata URL, `client_id`, scopes, and the redirect URI. Swift Package Manager resolves `from: "0.1.0"` against version tags on `main`.
+Settings live in `OIDCConfiguration.plist`: the provider metadata URL, `client_id`, scopes, and the redirect URI. Swift Package Manager resolves `from: "0.2.0"` against version tags on `main`.
 
 ## Tests
 
@@ -95,7 +95,7 @@ node scripts/register-iya-sts-client.mjs
 cd Demo && swift run CAEPDemo
 ```
 
-The register script needs `ADMIN_API_CLIENT_SECRET` and runs once. The demo's settings are `Demo/Sources/CAEPDemo/Resources/OIDCConfiguration.plist`. On a Linux desktop, `install/appimage-docker.sh` writes `dist/CAEP_Demo-0.1.0-x86_64.AppImage`.
+The register script needs `ADMIN_API_CLIENT_SECRET` and runs once. The demo's settings are `Demo/Sources/CAEPDemo/Resources/OIDCConfiguration.plist`. On a Linux desktop, `install/appimage-docker.sh` writes `dist/CAEP_Demo-0.2.0-x86_64.AppImage`.
 
 ## Releases
 

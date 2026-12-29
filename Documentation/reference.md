@@ -16,7 +16,7 @@ Add the package with Swift Package Manager:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/rcbj/swift-oidc-caep-native-app.git", from: "0.1.0"),
+    .package(url: "https://github.com/rcbj/swift-oidc-caep-native-app.git", from: "0.2.0"),
 ],
 ```
 
@@ -28,7 +28,7 @@ and the product to your target:
 
 In Xcode: **File → Add Package Dependencies…**, the same URL, and the **OIDCCAEPClient** library for your app target.
 
-**Versions** are semantic-version tags. `from: "0.1.0"` takes every later version below 1.0.0; while the version is 0.x a minor version may change the API, so `.upToNextMinor(from: "0.1.0")` stays on 0.1. For a reproducible build, commit `Package.resolved`.
+**Versions** are semantic-version tags. `from: "0.2.0"` takes every later version below 1.0.0; while the version is 0.x a minor version may change the API, so `.upToNextMinor(from: "0.2.0")` stays on 0.1. For a reproducible build, commit `Package.resolved`.
 
 ## Signature and encryption algorithms
 

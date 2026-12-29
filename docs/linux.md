@@ -144,7 +144,7 @@ Differences in the Linux (GTK) front end:
 
 ```sh
 install/appimage-docker.sh                  # no Swift needed: builds in the Swift 6.2 Ubuntu 22.04 image
-./dist/CAEP_Demo-0.1.0-x86_64.AppImage
+./dist/CAEP_Demo-0.2.0-x86_64.AppImage
 ```
 
 `install/appimage.sh` builds the image directly where Swift 6.2 and `libgtk-4-dev` are installed; the AppImage workflow runs it on every push and uploads the result as the `caep-demo-x86_64` artifact.

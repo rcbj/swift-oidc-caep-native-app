@@ -315,6 +315,8 @@ func verifyJWT(_ token: String, keys: RemoteJWKSet, options o: JWTVerifyOptions)
     guard o.algorithms.contains(alg) else { throw JOSEError.algNotAllowed("\"alg\" (Algorithm) Header Parameter value not allowed") }
     if jws.header["crit"] != nil { throw JOSEError.notSupported("Extension Header Parameter in crit is not recognized") }
     if jws.header["b64"] != nil { throw JOSEError.notSupported("b64 is not supported") }
+    // A `kid` that is present must be a string (RFC 7515 §4.1.4), whichever provider would verify.
+    if let kid = jws.header["kid"], kid.stringValue == nil { throw JOSEError.invalid("JWS header kid must be a string") }
 
     let candidates = try await keys.candidates(for: jws.header)
     var verified = false

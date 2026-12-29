@@ -68,7 +68,7 @@ git switch -c feature/<short-name>    # or fix/<short-name>
 # commit, push, and open a pull request into develop
 ```
 
-A release is a semantic-version tag on `main` (`0.1.0`, `0.1.1`, …). Swift Package Manager resolves `from: "0.1.0"` against those tags.
+A release is a semantic-version tag on `main` (`0.1.0`, `0.1.1`, `0.2.0`, …). Swift Package Manager resolves `from: "0.2.0"` against those tags.
 
 ## Layout of the repository
 

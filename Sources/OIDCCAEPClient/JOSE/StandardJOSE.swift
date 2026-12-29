@@ -46,6 +46,9 @@ enum StandardJWS {
         } catch let e as JWTError where e.errorType == .signatureVerificationFailed {
             return false
         } catch {
+            // This catch-all never accepts on jwt-kit's word: any other error is a refusal by this key, except
+            // the one case below, where the answer is jwt-kit's own signature check (verifySignature), never
+            // the error itself.
             // jwt-kit refuses a payload that is not UTF-8 after the signature has been checked, where this
             // library's own order is signature first, then "JWT Claims Set must be a top-level JSON
             // object". For that one case, ask jwt-kit's algorithm for the signature alone.
