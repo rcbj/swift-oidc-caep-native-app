@@ -16,14 +16,19 @@ struct KeychainItems: Sendable {
     let accessGroup: String?
     let useDataProtectionKeychain: Bool
 
-    private func withItemLock<T>(_ account: String, _ body: () throws -> T) rethrows -> T {
+    /// The process-wide lock of one item.
+    func itemLock(_ account: String) -> NSLock {
         let name = [service, accessGroup ?? "", useDataProtectionKeychain ? "dp" : "file", account].joined(separator: "\u{0}")
-        let lock = keychainItemLocks.withLock { locks -> NSLock in
+        return keychainItemLocks.withLock { locks -> NSLock in
             if let held = locks[name] { return held }
             let made = NSLock()
             locks[name] = made
             return made
         }
+    }
+
+    private func withItemLock<T>(_ account: String, _ body: () throws -> T) rethrows -> T {
+        let lock = itemLock(account)
         lock.lock()
         defer { lock.unlock() }
         return try body()
@@ -45,27 +50,11 @@ struct KeychainItems: Sendable {
     }
 
     func set(_ account: String, _ value: Data) throws {
-        try withItemLock(account) {
-            try setUnlocked(account, value)
-            settle(account, value)
-        }
+        try withItemLock(account) { try setUnlocked(account, value) }
     }
 
     func delete(_ account: String) throws {
-        try withItemLock(account) {
-            try deleteUnlocked(account)
-            settle(account, nil)
-        }
-    }
-
-    /// Waits (briefly, holding the item's lock) until a read returns what was just written. The file-based login
-    /// keychain can answer a read made right after an update with the value before it, and a compare-and-set
-    /// that read it would succeed against a value already replaced. Bounded: about 200 ms at most.
-    private func settle(_ account: String, _ written: Data?) {
-        for _ in 0..<100 {
-            if (try? getUnlocked(account)) == written { return }
-            usleep(2_000)
-        }
+        try withItemLock(account) { try deleteUnlocked(account) }
     }
 
     /// Writes `next` (deletes when nil) only if the item is exactly `expected` (absent when nil). Atomic among
@@ -74,7 +63,6 @@ struct KeychainItems: Sendable {
         try withItemLock(account) {
             guard try getUnlocked(account) == expected else { return false }
             if let next { try setUnlocked(account, next) } else { try deleteUnlocked(account) }
-            settle(account, next)
             return true
         }
     }

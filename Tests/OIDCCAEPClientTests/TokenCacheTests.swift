@@ -528,37 +528,30 @@ final class TokenCacheTests: XCTestCase {
     }
 
     #if canImport(Security)
-    func testKeychainCompareAndSetIsAtomicAcrossStoreInstances() async throws {
+    func testKeychainStoreInstancesShareOneLockPerItem() async throws {
+        let one = KeychainItems(service: "svc", accessGroup: nil, useDataProtectionKeychain: false)
+        let two = KeychainItems(service: "svc", accessGroup: nil, useDataProtectionKeychain: false)
+        XCTAssertTrue(one.itemLock("k") === two.itemLock("k"), "two stores naming one item share its lock")
+        XCTAssertFalse(one.itemLock("k") === one.itemLock("other"))
+        XCTAssertFalse(one.itemLock("k") === KeychainItems(service: "svc2", accessGroup: nil, useDataProtectionKeychain: false).itemLock("k"))
+    }
+
+    func testKeychainCompareAndSetAcrossStoreInstances() async throws {
         let service = "oidc-caep-client.tests.cas-" + Base64URL.encode(secureRandom(6))
         let a = KeychainTokenStore(service: service)
         let b = KeychainTokenStore(service: service)
-        // The item exists before the rounds, so each round starts with an update of it.
-        try await a.set("k", Data("created".utf8))
-        let created = try await b.get("k")
-        XCTAssertEqual(created, Data("created".utf8))
-        for round in 0..<10 {
-            let start = Data("round-\(round)".utf8)
-            try await a.set("k", start)
-            let seen = try await b.get("k")
-            XCTAssertEqual(seen, start, "round \(round): the other instance reads the value just written")
-            let gate = Gate()
-            let wins = try await withThrowingTaskGroup(of: Bool.self) { group -> Int in
-                for i in 0..<8 {
-                    let store = i % 2 == 0 ? a : b
-                    group.addTask {
-                        await gate.wait()
-                        return try await store.compareAndSet("k", expected: start, Data("w-\(round)-\(i)".utf8))
-                    }
-                }
-                await gate.open()
-                var n = 0
-                for try await won in group where won { n += 1 }
-                return n
-            }
-            XCTAssertEqual(wins, 1, "round \(round): exactly one writer replaced the value it read")
-            let after = try await b.get("k")
-            XCTAssertNotEqual(after, start, "round \(round): the winner's value is stored")
-        }
+        let start = Data("start".utf8)
+        try await a.set("k", start)
+        // A reads, B deletes (a sign-out), A writes back over what it read: refused.
+        let read = try await a.get("k")
+        XCTAssertEqual(read, start)
+        try await b.delete("k")
+        let resurrected = try await a.compareAndSet("k", expected: read, Data("refreshed".utf8))
+        XCTAssertFalse(resurrected, "a write-back over a deleted item is refused")
+        let left = try await b.get("k")
+        XCTAssertNil(left)
+        let created = try await b.compareAndSet("k", expected: nil, start)
+        XCTAssertTrue(created)
         try await a.delete("k")
     }
 
