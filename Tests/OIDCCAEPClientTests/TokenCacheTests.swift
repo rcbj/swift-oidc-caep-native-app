@@ -532,9 +532,15 @@ final class TokenCacheTests: XCTestCase {
         let service = "oidc-caep-client.tests.cas-" + Base64URL.encode(secureRandom(6))
         let a = KeychainTokenStore(service: service)
         let b = KeychainTokenStore(service: service)
+        // The item exists before the rounds, so each round starts with an update of it.
+        try await a.set("k", Data("created".utf8))
+        let created = try await b.get("k")
+        XCTAssertEqual(created, Data("created".utf8))
         for round in 0..<10 {
             let start = Data("round-\(round)".utf8)
             try await a.set("k", start)
+            let seen = try await b.get("k")
+            XCTAssertEqual(seen, start, "round \(round): the other instance reads the value just written")
             let gate = Gate()
             let wins = try await withThrowingTaskGroup(of: Bool.self) { group -> Int in
                 for i in 0..<8 {
@@ -550,6 +556,8 @@ final class TokenCacheTests: XCTestCase {
                 return n
             }
             XCTAssertEqual(wins, 1, "round \(round): exactly one writer replaced the value it read")
+            let after = try await b.get("k")
+            XCTAssertNotEqual(after, start, "round \(round): the winner's value is stored")
         }
         try await a.delete("k")
     }
