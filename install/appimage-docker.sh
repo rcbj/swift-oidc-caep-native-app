@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 #
 # Build the AppImage on a machine without Swift: runs install/appimage.sh in
-# the official Swift 6.1 image for Ubuntu 22.04 (the glibc the AppImage is
+# the official Swift 6.2 image for Ubuntu 22.04 (the glibc the AppImage is
 # linked against, as in CI), with GTK 4's headers installed. Needs Docker.
 #
 #   install/appimage-docker.sh      # writes dist/CAEP_Demo-<version>-x86_64.AppImage
@@ -16,7 +16,7 @@ docker run --rm \
     -v caep-demo-swiftpm-cache:/root/.cache \
     -w /w \
     -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
-    swift:6.1-jammy \
+    swift:6.2-jammy \
     sh -c '
         set -eu
         apt-get update -qq >/dev/null

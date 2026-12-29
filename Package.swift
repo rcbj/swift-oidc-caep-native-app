@@ -1,4 +1,4 @@
-// swift-tools-version:5.9
+// swift-tools-version:6.2
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 //
@@ -15,7 +15,12 @@ let package = Package(
     dependencies: [
         // Apple's swift-crypto: CryptoKit's API on every platform (it re-exports CryptoKit on Apple
         // platforms), plus _CryptoExtras for RSA signing, verification and RSA-OAEP / AES-CBC decryption.
-        .package(url: "https://github.com/apple/swift-crypto.git", "3.8.0"..<"6.0.0"),
+        // 4.1.0 is the oldest swift-crypto jwt-kit 5.9 accepts.
+        .package(url: "https://github.com/apple/swift-crypto.git", "4.1.0"..<"6.0.0"),
+        // Vapor's jwt-kit (MIT): the `standard` JOSE provider, which parses and verifies the JWS of the
+        // classical algorithms (JOSE/Providers.swift lists which). 5.9.2 or later: earlier releases have
+        // published advisories. It needs the Swift 6.2 toolchain.
+        .package(url: "https://github.com/vapor/jwt-kit.git", "5.9.2"..<"6.0.0"),
     ],
     targets: [
         // Algorithms CryptoKit / swift-crypto do not offer on macOS 13 and Linux: ML-DSA, SLH-DSA, Ed448,
@@ -43,6 +48,7 @@ let package = Package(
                 "COIDCCAEPCrypto",
                 .product(name: "Crypto", package: "swift-crypto"),
                 .product(name: "_CryptoExtras", package: "swift-crypto"),
+                .product(name: "JWTKit", package: "jwt-kit"),
             ]
         ),
         .testTarget(
@@ -57,5 +63,8 @@ let package = Package(
             // The signature interop vectors, read from disk by SignatureVectorTests.
             exclude: ["Fixtures"]
         ),
-    ]
+    ],
+    // The 6.2 manifest is for jwt-kit (see above): Swift 6.0 and 6.1 toolchains skip this release rather than
+    // fail to resolve it. The sources stay in the Swift 5 language mode they are written in.
+    swiftLanguageModes: [.v5]
 )

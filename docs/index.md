@@ -12,7 +12,7 @@ An OpenID Connect client library for **native macOS apps**, written in Swift. It
 - **Several accounts:** several people signed in to one app, with one active account.
 - **CAEP:** subscribing to the identity provider's Shared Signals stream, with one handler per CAEP event and a hook for your own logic. `CAEPEnabled` defaults to true. Set it to false to turn off CAEP and RISC: the receiver is not started, and `ssf.read` and `ssf.manage` are left out of the authorization request, so the app can sign in at an identity provider that does not implement Shared Signals.
 
-The library product is `OIDCCAEPClient`. It needs macOS 13 or later and Swift 5.9 or later, and its only package dependency is Apple's [swift-crypto](https://github.com/apple/swift-crypto). See [Signature algorithms](algorithms.md#signature-algorithms) for what it verifies. It also runs on Linux desktops (GNOME, KDE): sign-in goes through the default browser and a loopback redirect, and tokens stay in memory. The demo has a GTK version, packaged as an AppImage. See [Linux and macOS](linux.md) for every difference.
+The library product is `OIDCCAEPClient`. It needs macOS 13 or later and the Swift 6.2 toolchain (Xcode 26) or later. Its package dependencies are Apple's [swift-crypto](https://github.com/apple/swift-crypto) and Vapor's [jwt-kit](https://github.com/vapor/jwt-kit) (MIT), which parses and verifies the JWS of the classical algorithms. See [Signature algorithms](algorithms.md#signature-algorithms) for what it verifies. It also runs on Linux desktops (GNOME, KDE): sign-in goes through the default browser and a loopback redirect, and tokens stay in memory. The demo has a GTK version, packaged as an AppImage. See [Linux and macOS](linux.md) for every difference.
 
 ## Install
 
@@ -22,7 +22,7 @@ The package is installed with Swift Package Manager.
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/rcbj/swift-oidc-caep-native-app.git", from: "0.1.0"),
+    .package(url: "https://github.com/rcbj/swift-oidc-caep-native-app.git", from: "0.2.0"),
 ],
 targets: [
     .executableTarget(

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 # SPDX-License-Identifier: MIT
 #
-# The whole suite once a day: the XCTest suite in the Swift 6.1 container, then the live half
+# The whole suite once a day: the XCTest suite in the Swift 6.2 container, then the live half
 # (scripts/live_iya_sts.py), which builds iya-sts from its main branch, starts it in memory mode, and
 # runs LiveIyaSTSTests against it in the same container image.
 name: Nightly
