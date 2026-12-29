@@ -45,7 +45,7 @@ final class TokenCacheTests: XCTestCase {
         XCTAssertEqual(keys.count, 1)
         XCTAssertFalse(keys[0].contains("acct-alice"))
         XCTAssertTrue(keys[0].hasPrefix("c1."))
-        let raw = try XCTUnwrap(await store.get(keys[0]))
+        let raw = try unwrapped(await store.get(keys[0]))
         let text = String(decoding: raw, as: UTF8.self)
         for secret in [ts.accessToken, ts.refreshToken!, ts.idToken!, "user-1"] { XCTAssertFalse(text.contains(secret)) }
         let envelope = try JSONValue.parseObject(raw)
@@ -57,7 +57,7 @@ final class TokenCacheTests: XCTestCase {
 
         // A fresh nonce per write: the same tokens written again are different bytes.
         try await tokens.set("acct-alice", ts)
-        let again = try XCTUnwrap(await store.get(keys[0]))
+        let again = try unwrapped(await store.get(keys[0]))
         XCTAssertNotEqual(raw, again)
     }
 
@@ -68,7 +68,7 @@ final class TokenCacheTests: XCTestCase {
         let tokens = TokenManager(client: client, store: store, autoRefresh: false)
         try await tokens.set("k", ts)
         let slot = await store.keys[0]
-        var envelope = try JSONValue.parseObject(try XCTUnwrap(await store.get(slot)))
+        var envelope = try JSONValue.parseObject(try unwrapped(await store.get(slot)))
         var ct = try XCTUnwrap(envelope.string("ct").flatMap(Base64URL.decode))
         ct[0] ^= 1
         envelope["ct"] = .string(Base64URL.encode(ct))
@@ -89,7 +89,7 @@ final class TokenCacheTests: XCTestCase {
         try await tokens.set("bob", TokenSet(accessToken: "bob-at"))
         let bobSlot = await store.keys.first { $0 != aliceSlot }!
         // Alice's sealed entry pasted into Bob's slot: the additional data names the slot, so it does not open.
-        await store.set(bobSlot, try XCTUnwrap(await store.get(aliceSlot)))
+        await store.set(bobSlot, try unwrapped(await store.get(aliceSlot)))
         let bob = try await tokens.get("bob")
         XCTAssertNil(bob)
         let alice = try await tokens.get("alice")
@@ -115,7 +115,7 @@ final class TokenCacheTests: XCTestCase {
         let keys = await store.values.keys.sorted()
         XCTAssertEqual(keys.count, 1)
         XCTAssertTrue(keys[0].hasPrefix("c1."))
-        let record = try JSONValue.parseObject(try XCTUnwrap(await store.get(keys[0])))
+        let record = try JSONValue.parseObject(try unwrapped(await store.get(keys[0])))
         XCTAssertNil(record["v"], "no envelope without a key")
         XCTAssertNotNil(record["createdAt"])
         XCTAssertEqual(lines.current.filter { $0.contains("TokenCacheOptions.keyProvider") }.count, 1)
@@ -145,7 +145,7 @@ final class TokenCacheTests: XCTestCase {
         XCTAssertEqual(read, ts)
         try await after.set("k", ts)
         let slot = await store.values.keys.first!
-        let kid = try JSONValue.parseObject(try XCTUnwrap(await store.get(slot))).string("kid")
+        let kid = try JSONValue.parseObject(try unwrapped(await store.get(slot))).string("kid")
         XCTAssertEqual(kid, "k2")
         let gone = TokenManager(client: client, store: store, autoRefresh: false,
                                 cache: TokenCacheOptions(keyProvider: try staticProvider(current: "k3", kids: ["k3"])))
@@ -441,4 +441,9 @@ actor Gate {
         for w in waiters { w.resume() }
         waiters = []
     }
+}
+
+/// `XCTUnwrap` for a value that needs `await` (its autoclosure cannot hold one).
+func unwrapped<T>(_ value: T?, file: StaticString = #filePath, line: UInt = #line) throws -> T {
+    try XCTUnwrap(value, file: file, line: line)
 }
