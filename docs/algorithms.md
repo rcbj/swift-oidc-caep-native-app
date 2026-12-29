@@ -17,7 +17,7 @@ Every algorithm has one provider, named in one table in the code (`Sources/OIDCC
 | JWS signing (DPoP) | none | every algorithm: signers include the Secure Enclave key and an app's own `JWSSigner`, which jwt-kit cannot sign with; the classical ones use swift-crypto |
 | JWE decryption | none | every `alg` and `enc`: jwt-kit has no JWE |
 
-What stays above both providers, the same for every algorithm: the allow-list (`none` and `HS*` are on none), `crit` and `b64` refused, the key chosen by `kid` from the provider's JWKS only and matched to the `alg`, RSA keys of 2048 bits or more (checked before jwt-kit sees the key), and one check of the claims after the signature, with the same errors and messages whichever provider verified it.
+What stays above both providers, the same for every algorithm: every base64url segment and JWK member decoded strictly (no padding, and only the canonical encoding: the unused bits of the last character must be zero), the allow-list (`none` and `HS*` are on none), `crit` and `b64` refused, the key chosen by `kid` from the provider's JWKS only and matched to the `alg`, RSA keys of 2048 bits or more (checked before jwt-kit sees the key), and one check of the claims after the signature, with the same errors and messages whichever provider verified it.
 
 ## Signature algorithms
 
