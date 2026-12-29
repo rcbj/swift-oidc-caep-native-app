@@ -63,8 +63,18 @@ struct SecureCache: Sendable {
 
     private func readSlot(_ slot: String, raw: Data?) async throws -> CacheRead {
         guard let raw else { return .none }
-        guard let entry = try await open(slot, raw) else {
-            try? await store.delete(slot)
+        // A key provider that fails (the Keychain locked, a KMS down) throws from open() and deletes nothing.
+        let entry: CacheEntry
+        switch try await open(slot, raw) {
+        case .entry(let e):
+            entry = e
+        case .unknownKey:
+            // Written with a key this process does not have (yet, or any longer): a miss, never a deletion, so a
+            // rolling rotation in which some processes hold the new key first loses nobody's session.
+            return .none
+        case .malformed:
+            // Altered, forged, or plaintext where entries are encrypted: never accepted, and removed.
+            _ = try? await store.compareAndSet(slot, expected: raw, nil)
             return .none
         }
         let t = now().timeIntervalSince1970
@@ -140,26 +150,35 @@ struct SecureCache: Sendable {
         ]).jsonData()
     }
 
-    private func open(_ slot: String, _ raw: Data) async throws -> CacheEntry? {
-        guard let outer = try? JSONValue.parseObject(raw) else { return nil }
+    enum Opened {
+        case entry(CacheEntry)
+        /// A well-formed envelope under a kid the provider does not know (or an envelope where no key is configured).
+        case unknownKey
+        /// Not an entry this cache wrote, or one whose tag does not verify.
+        case malformed
+    }
+
+    /// Throws only when the key provider does.
+    private func open(_ slot: String, _ raw: Data) async throws -> Opened {
+        guard let outer = try? JSONValue.parseObject(raw) else { return .malformed }
         var record: Data
         if let provider {
             guard outer["v"]?.intValue == 1, let kid = outer.string("kid"),
                   let nonce = outer.string("nonce").flatMap(Base64URL.decode), nonce.count == 12,
-                  let ct = outer.string("ct").flatMap(Base64URL.decode), ct.count >= 16,
-                  let key = try await provider.byId(kid) else { return nil }
+                  let ct = outer.string("ct").flatMap(Base64URL.decode), ct.count >= 16 else { return .malformed }
+            guard let key = try await provider.byId(kid) else { return .unknownKey }
             guard let box = try? AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: nonce), ciphertext: ct.dropLast(16), tag: ct.suffix(16)),
-                  let opened = try? AES.GCM.open(box, using: key.key, authenticating: Self.aad(namespace, slot, kid)) else { return nil }
+                  let opened = try? AES.GCM.open(box, using: key.key, authenticating: Self.aad(namespace, slot, kid)) else { return .malformed }
             record = opened
         } else {
-            // Unencrypted by configuration; an envelope here was written with a key this cache no longer has.
-            guard outer["v"] == nil else { return nil }
+            // Unencrypted by configuration; an envelope here was written with a key this cache is not given.
+            if outer["v"] != nil, outer.string("kid") != nil { return .unknownKey }
             record = raw
         }
         defer { if provider != nil { wipe(&record) } }
         guard let o = try? JSONValue.parseObject(record), let created = o["createdAt"]?.doubleValue,
-              let used = o["lastUsedAt"]?.doubleValue, let value = o.string("value").flatMap(Base64URL.decode) else { return nil }
-        return CacheEntry(payload: value, raw: raw, createdAt: created, lastUsedAt: used)
+              let used = o["lastUsedAt"]?.doubleValue, let value = o.string("value").flatMap(Base64URL.decode) else { return .malformed }
+        return .entry(CacheEntry(payload: value, raw: raw, createdAt: created, lastUsedAt: used))
     }
 
     /// The label, namespace, slot and kid, each with a four-octet big-endian length.

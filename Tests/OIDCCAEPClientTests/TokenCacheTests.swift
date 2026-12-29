@@ -150,7 +150,76 @@ final class TokenCacheTests: XCTestCase {
         let gone = TokenManager(client: client, store: store, autoRefresh: false,
                                 cache: TokenCacheOptions(keyProvider: try staticProvider(current: "k3", kids: ["k3"])))
         let unreadable = try await gone.get("k")
-        XCTAssertNil(unreadable, "a retired key's entries are no session")
+        XCTAssertNil(unreadable, "an entry under a kid this process lacks is no session")
+        let kept = await store.values.count
+        XCTAssertEqual(kept, 1, "and is kept: a process that has the key still reads it (rolling rotation)")
+        let stillThere = try await after.get("k")
+        XCTAssertEqual(stillThere, ts)
+    }
+
+    func testAFailingKeyProviderDeletesNothing() async throws {
+        let op = StubOP()
+        let (client, ts) = try await signedIn(op)
+        let store = PlainAppStore()
+        let good = try staticProvider()
+        let writer = TokenManager(client: client, store: store, autoRefresh: false, cache: TokenCacheOptions(keyProvider: good))
+        try await writer.set("k", ts)
+        let failing = CallbackCacheKeyProvider(current: { good.current() }, byId: { _ in throw StubError("KMS unavailable") },
+                                               indexKey: { good.indexKey() })
+        let reader = TokenManager(client: client, store: store, autoRefresh: false, cache: TokenCacheOptions(keyProvider: failing))
+        do {
+            _ = try await reader.get("k")
+            XCTFail("a provider failure is an error, not a missing session")
+        } catch {}
+        let kept = await store.values.count
+        XCTAssertEqual(kept, 1)
+        let back = try await writer.get("k")
+        XCTAssertEqual(back, ts, "the entry survived the provider's failure")
+    }
+
+    func testAMalformedEnvelopeIsDeleted() async throws {
+        let op = StubOP()
+        let (client, ts) = try await signedIn(op)
+        let store = PlainAppStore()
+        let tokens = TokenManager(client: client, store: store, autoRefresh: false, cache: TokenCacheOptions(keyProvider: try staticProvider()))
+        try await tokens.set("k", ts)
+        let slot = await store.values.keys.first!
+        await store.set(slot, Data("{\"v\":1,\"kid\":\"k1\"}".utf8))
+        let read = try await tokens.get("k")
+        XCTAssertNil(read)
+        let left = await store.values.count
+        XCTAssertEqual(left, 0)
+    }
+
+    func testARefreshDoesNotOverwriteASignInMadeAfterADelete() async throws {
+        let op = StubOP()
+        let (client, ts) = try await signedIn(op)
+        await op.configure { $0.tokenDelay = 200_000_000 }
+        let store = MemoryTokenStore()
+        let a = TokenManager(client: client, store: store, autoRefresh: false)
+        let b = TokenManager(client: client, store: store, autoRefresh: false)
+        try await a.set("k", ts)
+        async let refreshed = a.refresh("k")
+        try await Task.sleep(nanoseconds: 50_000_000)
+        // Revoked, then signed in again, while the refresh is in flight: the same slot, a new write.
+        try await b.delete("k")
+        let again = TokenSet(accessToken: "after-sign-in", refreshToken: "rt-after-sign-in")
+        try await b.set("k", again)
+        let result = try? await refreshed
+        let stored = try await b.get("k")
+        XCTAssertEqual(stored?.accessToken, "after-sign-in", "the refresh did not write the revoked session's tokens over the new sign-in")
+        if let result { XCTAssertEqual(result.accessToken, "after-sign-in") }
+    }
+
+    func testEveryManagerOverOneMemoryStoreSharesItsKey() async throws {
+        let op = StubOP()
+        let (client, ts) = try await signedIn(op)
+        let store = MemoryTokenStore()
+        try await TokenManager(client: client, store: store, autoRefresh: false).set("k", ts)
+        let other = try await TokenManager(client: client, store: store, autoRefresh: false).get("k")
+        XCTAssertEqual(other, ts, "the key is the store's, not the manager's")
+        let elsewhere = try await TokenManager(client: client, store: MemoryTokenStore(), autoRefresh: false).get("k")
+        XCTAssertNil(elsewhere)
     }
 
     // MARK: 5: lifetimes

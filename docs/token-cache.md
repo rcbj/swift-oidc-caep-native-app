@@ -37,7 +37,9 @@ AES-GCM is swift-crypto's (CryptoKit on Apple platforms). A fresh random nonce i
 
 Inside is a record `{ w, createdAt, lastUsedAt, value }`: `w` is a random write id, so that two writes never produce the same bytes. Without a key provider the record itself is stored.
 
-**An entry that does not open** (altered, written with a key the provider no longer has, or unencrypted where a key is configured) is deleted and read as no session: the person signs in again. It is never an error the app has to handle.
+**An entry that does not open** because it was altered, its tag does not verify, it is malformed, or it is unencrypted where a key is configured, is deleted and read as no session: the person signs in again. It is never an error the app has to handle. **An entry under a `kid` the provider does not know** is read as no session but **kept**. During a rolling rotation, the processes that already hold the new key still read it. **A key provider that fails** (the Keychain unavailable, a KMS callback throwing) throws from the read and deletes nothing.
+
+Each write's bytes carry a random write id, so the version a compare-and-set names is never repeated, even for an entry deleted and written again (a sign-out followed by a new sign-in). A refresh that started before the delete cannot write over the new sign-in. No operation decrypts or scans every entry: reads, writes and lifetime checks touch one slot.
 
 ## Key providers
 
