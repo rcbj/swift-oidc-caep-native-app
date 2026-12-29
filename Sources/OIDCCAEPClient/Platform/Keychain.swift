@@ -123,9 +123,10 @@ public actor KeychainTokenStore: TokenStore {
     public func get(_ key: String) throws -> Data? { try items.get(key) }
     public func set(_ key: String, _ value: Data) throws { try items.set(key, value) }
     public func delete(_ key: String) throws { try items.delete(key) }
-    /// Atomic among every `KeychainTokenStore` in this process that names the same item (a process-wide lock per
-    /// service, access group and account). The Keychain has no conditional write, so two processes sharing one
-    /// service are not serialised.
+    /// Serialised among every `KeychainTokenStore` in this process that names the same item (a process-wide lock
+    /// per service, access group and account), so a write-back over an item another instance deleted is refused.
+    /// The Keychain has no conditional write: this is as atomic as its reads, which in the file-based login keychain
+    /// may briefly lag an update, and two processes sharing one service are not serialised.
     public func compareAndSet(_ key: String, expected: Data?, _ next: Data?) throws -> Bool {
         try items.compareAndSet(key, expected: expected, next)
     }
