@@ -45,17 +45,22 @@ enum StandardJWS {
             return true
         } catch let e as JWTError where e.errorType == .signatureVerificationFailed {
             return false
-        } catch {
-            // This catch-all never accepts on jwt-kit's word: any other error is a refusal by this key, except
-            // the one case below, where the answer is jwt-kit's own signature check (verifySignature), never
-            // the error itself.
-            // jwt-kit refuses a payload that is not UTF-8 after the signature has been checked, where this
-            // library's own order is signature first, then "JWT Claims Set must be a top-level JSON
-            // object". For that one case, ask jwt-kit's algorithm for the signature alone.
-            guard String(data: payload, encoding: .utf8) == nil else { return false }
+        } catch let e as JWTError where e.errorType == .malformedToken && e.reason == payloadNotUTF8
+                                         && String(data: payload, encoding: .utf8) == nil {
+            // jwt-kit refuses a claims set that is not UTF-8 while decoding it, after the signature has been
+            // checked. The header reached jwt-kit only as UTF-8 (CompactJWS refuses any other), so this is
+            // the payload's error. The wrapper's order is signature first, then "JWT Claims Set must be
+            // UTF-8", so for this one error ask jwt-kit's algorithm for the signature alone. Should jwt-kit
+            // word the error differently, this case is not taken and the token is refused here instead.
             return await verifySignature(jwk: jwk, alg: alg, signature: signature, input: signingInput)
+        } catch {
+            // Every other error is a refusal by this key: nothing here accepts on an error.
+            return false
         }
     }
+
+    /// jwt-kit's reason for a header or claims set that is not UTF-8 (`base64URLDecodedData`).
+    static let payloadNotUTF8 = "Header and payload must be UTF-8 encoded."
 
     /// jwt-kit's verification of one signature over `input` (DPoP proofs, tests).
     static func verifySignature(jwk: JSONObject, alg: String, signature: Data, input: Data) async -> Bool {

@@ -667,7 +667,7 @@ struct JWEPolicy: Sendable {
 func decryptJWE(_ token: String, keys: [JWEDecryptionKey], policy: JWEPolicy) throws -> (header: JSONObject, plaintext: Data) {
     let parts = token.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
     guard parts.count == 5 else { throw JOSEError.invalid("Invalid Compact JWE") }
-    guard let headerBytes = Base64URL.decode(parts[0]), let header = try? JSONValue.parseObject(headerBytes) else {
+    guard let headerBytes = Base64URL.decode(parts[0]), let header = try? parseJOSEObject(headerBytes) else {
         throw JOSEError.invalid("Invalid JWE Protected Header")
     }
     guard let alg = header.string("alg") else { throw JOSEError.invalid("JWE header has no alg") }
