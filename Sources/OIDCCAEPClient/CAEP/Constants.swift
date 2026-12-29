@@ -30,6 +30,7 @@ public enum SSF {
 /// OpenID RISC 1.0 event types (receivable through ``SSFReceiver/onEvent(_:_:)``).
 public enum RISC {
     public static let accountCredentialChangeRequired = riscBase + "account-credential-change-required"
+    public static let sessionsRevoked = riscBase + "sessions-revoked"
     public static let accountPurged = riscBase + "account-purged"
     public static let accountDisabled = riscBase + "account-disabled"
     public static let accountEnabled = riscBase + "account-enabled"

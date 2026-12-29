@@ -77,14 +77,18 @@ public struct AccountManagerOptions: Sendable {
     /// Runs before an account's tokens are deleted by ``AccountManager/signOut(_:revoke:endSession:postLogoutRedirectURI:)``
     /// or ``AccountManager/end(_:reason:)`` (e.g. to delete its CAEP stream while its tokens still work).
     public var onLeave: (@Sendable (Account, AccountAccess) async -> Void)?
+    /// How the cache's entries are encrypted, named and aged (``TokenCacheOptions``). The idle timeout and absolute
+    /// lifetime apply to each account's tokens; the account list holds no token and does not expire.
+    public var cache: TokenCacheOptions
 
     public init(store: any TokenStore = defaultTokenStore(), storeKey: String = "accounts", refreshSkew: TimeInterval = 60,
                 maxAccounts: Int = 10, rememberSignedOutDays: Double = 30,
                 loginHint: @escaping @Sendable (Account) -> String? = { $0.preferredUsername ?? $0.email },
                 onActivate: (@Sendable (Account, AccountAccess) async throws -> Void)? = nil,
                 onDeactivate: (@Sendable (Account) async -> Void)? = nil,
-                onLeave: (@Sendable (Account, AccountAccess) async -> Void)? = nil) {
+                onLeave: (@Sendable (Account, AccountAccess) async -> Void)? = nil, cache: TokenCacheOptions = .init()) {
         self.store = store
+        self.cache = cache
         self.storeKey = storeKey
         self.refreshSkew = refreshSkew
         self.maxAccounts = maxAccounts
@@ -150,11 +154,15 @@ public actor AccountManager {
     private var subscription: EventSubscription?
     private var restored = false
     private let persistLock = KeyedAsyncLock()
+    private let listCache: SecureCache
 
     public init(client: OIDCClient, options: AccountManagerOptions = .init()) {
         self.client = client
         self.options = options
-        tokens = TokenManager(client: client, store: options.store, refreshSkew: options.refreshSkew)
+        let provider = resolveCacheKeyProvider(options.cache, store: options.store, owner: "AccountManager")
+        tokens = TokenManager(client: client, store: options.store, provider: provider, cache: options.cache, refreshSkew: options.refreshSkew)
+        listCache = SecureCache(store: options.store, namespace: "accounts", provider: provider, idleTimeout: 0, absoluteLifetime: 0,
+                                now: client.options.now)
         if options.store.isPersistent, client.dpopKey == nil {
             OIDCLog.log(.warning, "AccountManager: tokens are kept in persistent storage without DPoP. Anything that can read the store can use them anywhere; turn on DPoP or use MemoryTokenStore.")
         }
@@ -174,7 +182,8 @@ public actor AccountManager {
         }
         if !restored {
             restored = true
-            if let saved = try await options.store.getJSON(options.storeKey), let list = saved["accounts"] {
+            if case .entry(let entry) = try await listCache.read(options.storeKey), let saved = try? JSONValue.parseObject(entry.payload),
+               let list = saved["accounts"] {
                 let decoded = (try? JSONDecoder().decode([Account].self, from: try list.jsonData())) ?? []
                 accounts = Dictionary(decoded.map { ($0.key, $0) }, uniquingKeysWith: { _, b in b })
             }
@@ -182,7 +191,8 @@ public actor AccountManager {
             accounts = accounts.filter { !($0.value.status == .signedOut && ($0.value.changedAt ?? .distantPast) < forgetBefore) }
             try await persist()
         }
-        if let data = try await options.store.get(activeStoreKey), let remembered = String(data: data, encoding: .utf8), accounts[remembered] != nil {
+        if case .entry(let entry) = try await listCache.read(activeStoreKey), let remembered = String(data: entry.payload, encoding: .utf8),
+           accounts[remembered] != nil {
             do { try await activateInternal(remembered) } catch {
                 events.emit(.activationError(get(remembered), .wrap(error)))
             }
@@ -364,7 +374,7 @@ public actor AccountManager {
             }
         }
         activeKeyValue = key
-        try await options.store.set(activeStoreKey, Data(key.utf8))
+        try await listCache.write(activeStoreKey, Data(key.utf8))
         if accounts[key]?.status == .signedIn {
             accounts[key]?.lastUsedAt = now
             try await persist()
@@ -378,7 +388,7 @@ public actor AccountManager {
         guard let key = activeKeyValue else { return }
         await tokens.unschedule(key)
         activeKeyValue = nil
-        try? await options.store.delete(activeStoreKey)
+        try? await listCache.delete(activeStoreKey)
         if let a = accounts[key], let hook = options.onDeactivate { await hook(a) }
     }
 
@@ -440,11 +450,49 @@ public actor AccountManager {
         _ = try? await tokens.delete(key)
         if activeKeyValue == key {
             activeKeyValue = nil
-            try? await options.store.delete(activeStoreKey)
+            try? await listCache.delete(activeStoreKey)
             events.emit(.activated(nil, previous: a))
         }
         events.emit(.forgotten(a))
         events.emit(.change)
+    }
+
+    // MARK: Shared Signals
+
+    /// The events ``applySecurityEvent(_:)`` ends accounts on: CAEP session-revoked, credential-change and
+    /// token-claims-change; RISC sessions-revoked, account-disabled, account-purged, credential-compromise and
+    /// identifier-changed.
+    public static let endingEvents: [String] = [CAEP.sessionRevoked, CAEP.credentialChange, CAEP.tokenClaimsChange,
+                                                RISC.sessionsRevoked, RISC.accountDisabled, RISC.accountPurged,
+                                                RISC.credentialCompromise, RISC.identifierChanged]
+
+    /// Ends every account a security event is about, when it is one of ``endingEvents``, and returns them: their
+    /// tokens are removed from the store, so every manager over the same store loses them too. An event naming a
+    /// session (an SSF complex subject with `session`) ends only the account holding that `sid`; otherwise every
+    /// account of the subject. A token-claims-change ends the account too: its next sign-in (or ``resume(_:_:)``)
+    /// brings tokens with the new claims. Any other event changes nothing.
+    ///
+    /// Nothing calls this unless the app wires a receiver to it: ``SSFReceiver/endsAccounts(_:)``.
+    @discardableResult
+    public func applySecurityEvent(_ event: SecurityEvent) async throws -> [Account] {
+        guard Self.endingEvents.contains(event.type), let subject = event.subject else { return [] }
+        let reason = event.reasonUser?["en"] ?? Self.defaultReason(event.name)
+        var ended: [Account] = []
+        for a in accountsForSubject(subject) where a.status == .signedIn || a.status == .tokensMissing {
+            if let after = try await end(a.key, reason: reason) { ended.append(after) }
+        }
+        return ended
+    }
+
+    private static func defaultReason(_ name: String) -> String {
+        switch name {
+        case "session-revoked", "sessions-revoked": return "The session was revoked by the identity provider."
+        case "credential-change", "credential-compromise": return "A credential changed; sign in again."
+        case "token-claims-change": return "The account's details changed; sign in again."
+        case "account-disabled": return "The account was disabled."
+        case "account-purged": return "The account was removed."
+        default: return "The account's identifier changed; sign in again."
+        }
     }
 
     /// Cancels refresh timers (call on shutdown).
@@ -543,7 +591,7 @@ public actor AccountManager {
         try await persistLock.withLock("accounts") {
             let snapshot = await self.list()
             let data = try JSONEncoder().encode(snapshot)
-            try await self.options.store.setJSON(self.options.storeKey, ["accounts": try JSONValue.parse(data)])
+            try await self.listCache.write(self.options.storeKey, try JSONValue.object(["accounts": try JSONValue.parse(data)]).jsonData())
         }
     }
 }

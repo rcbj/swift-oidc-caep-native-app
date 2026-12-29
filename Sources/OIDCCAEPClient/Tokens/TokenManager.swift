@@ -20,6 +20,10 @@ extension OIDCError {
 ///   never written back.
 /// - ``set(_:_:schedule:)`` with `schedule: false`, and ``unschedule(_:)``, keep a key's tokens without
 ///   refreshing them.
+/// - Entries are encrypted, named by a keyed hash and checked for their idle timeout and absolute lifetime at
+///   every read (``TokenCacheOptions``). A refresh writes back by compare-and-set against the entry it read, so
+///   it never brings back tokens deleted (signed out, revoked) while it ran, in this process or another one
+///   sharing the store.
 public actor TokenManager {
     public enum Event: Sendable {
         /// New tokens obtained with the refresh token.
@@ -35,6 +39,7 @@ public actor TokenManager {
     public nonisolated let events = EventHub<Event>()
     public nonisolated let client: OIDCClient
     let store: any TokenStore
+    let cache: SecureCache
     let refreshSkew: TimeInterval
     let autoRefresh: Bool
     let minRefreshDelay: TimeInterval
@@ -46,9 +51,19 @@ public actor TokenManager {
     private let locks = KeyedAsyncLock()
 
     public init(client: OIDCClient, store: any TokenStore = defaultTokenStore(), refreshSkew: TimeInterval = 60, autoRefresh: Bool = true,
-                minRefreshDelay: TimeInterval = 1, retryDelay: TimeInterval = 5) {
+                minRefreshDelay: TimeInterval = 1, retryDelay: TimeInterval = 5, cache: TokenCacheOptions = .init()) {
+        let provider = resolveCacheKeyProvider(cache, store: store, owner: "TokenManager")
+        self.init(client: client, store: store, provider: provider, cache: cache, refreshSkew: refreshSkew, autoRefresh: autoRefresh,
+                  minRefreshDelay: minRefreshDelay, retryDelay: retryDelay)
+    }
+
+    init(client: OIDCClient, store: any TokenStore, provider: (any CacheKeyProvider)?, cache options: TokenCacheOptions, refreshSkew: TimeInterval,
+         autoRefresh: Bool = true, minRefreshDelay: TimeInterval = 1, retryDelay: TimeInterval = 5) {
         self.client = client
         self.store = store
+        let clock = client.options.now
+        cache = SecureCache(store: store, namespace: "tokens", provider: provider, idleTimeout: options.idleTimeout,
+                            absoluteLifetime: options.absoluteLifetime, now: clock)
         self.refreshSkew = refreshSkew
         self.autoRefresh = autoRefresh
         self.minRefreshDelay = minRefreshDelay
@@ -60,7 +75,10 @@ public actor TokenManager {
     /// Stores tokens for a key and (unless `schedule` is false) schedules their proactive refresh.
     @discardableResult
     public func set(_ key: String, _ tokenSet: TokenSet, schedule: Bool = true) async throws -> TokenSet {
-        try await store.setJSON(key, tokenSet.json)
+        var data = try JSONValue.object(tokenSet.json).jsonData()
+        defer { wipe(&data) }
+        // A new sign-in: its absolute lifetime starts now.
+        try await cache.write(key, data)
         if schedule { wanted.insert(key) } else { unschedule(key) }
         scheduleTimer(key, tokenSet)
         return tokenSet
@@ -80,8 +98,24 @@ public actor TokenManager {
 
     /// The cached tokens (possibly expired) for `key`.
     public func get(_ key: String) async throws -> TokenSet? {
-        guard let json = try await store.getJSON(key) else { return nil }
-        return try? TokenSet(json: json)
+        try await read(key)?.tokenSet
+    }
+
+    /// The entry and the version it was read as. An expired entry is deleted, unscheduled and reported as
+    /// `.expired`, and read as none.
+    private func read(_ key: String) async throws -> (tokenSet: TokenSet, entry: CacheEntry)? {
+        switch try await cache.read(key) {
+        case .none:
+            return nil
+        case .expired:
+            unschedule(key)
+            events.emit(.expired(key: key))
+            return nil
+        case .entry(var entry):
+            defer { wipe(&entry.payload) }
+            guard let json = try? JSONValue.parseObject(entry.payload), let ts = try? TokenSet(json: json) else { return nil }
+            return (ts, entry)
+        }
     }
 
     /// A usable access token for `key`, refreshing first if it is expired or about to expire. Prefer
@@ -125,26 +159,67 @@ public actor TokenManager {
         } catch {
             let e = OIDCError.wrap(error)
             events.emit(.refreshError(key: key, error: e))
-            if e.kind == .oauth, e.code == "invalid_grant" || e.code == "invalid_client" { await drop(key, .expired(key: key)) }
+            if e.kind == .oauth, e.code == "invalid_client" { await drop(key, .expired(key: key)) }
             throw e
         }
     }
 
     private func refreshHoldingLock(_ key: String, before: TokenSet) async throws -> TokenSet {
-        guard let current = try await get(key) else { throw OIDCError(kind: .general, "Tokens for \(key) were removed", code: "no_tokens") }
-        // Another refresh may have finished while this one waited for the lock.
+        guard let read0 = try await read(key) else { throw OIDCError(kind: .general, "Tokens for \(key) were removed", code: "no_tokens") }
+        var (current, entry) = read0
+        // Another refresh (here, or in another process sharing the store) may have finished while this one waited.
         if current.accessToken != before.accessToken, !current.isExpired(skew: refreshSkew, now: now) {
             scheduleTimer(key, current)
             return current
         }
-        let next = try await client.refresh(current)
-        // The key may have been deleted while the request was in flight. Its new tokens are revoked rather
-        // than left valid at the OP.
-        if try await store.get(key) == nil {
-            await client.revokeQuietly(accessToken: next.accessToken, refreshToken: next.refreshToken)
-            throw OIDCError(kind: .general, "Tokens for \(key) were removed during refresh", code: "no_tokens")
+        let sent = current.refreshToken
+        let next: TokenSet
+        do {
+            next = try await client.refresh(current)
+        } catch let e as OIDCError where e.kind == .oauth && e.code == "invalid_grant" {
+            // Refused: either another process rotated the refresh token first (then its tokens are, or are about
+            // to be, in the store), or the grant is gone (then so is the session). A re-read tells which; when the
+            // store still holds the token just refused, it is read once more after a moment, since the process that
+            // won may still be validating its response. Only the entry this refresh saw is deleted.
+            var seen: CacheEntry?
+            for attempt in 0..<2 {
+                if attempt > 0 { try? await Task.sleep(nanoseconds: UInt64(Self.rotationGrace * 1_000_000_000)) }
+                guard let again = try await read(key) else { break }
+                if again.tokenSet.refreshToken != sent {
+                    scheduleTimer(key, again.tokenSet)
+                    return again.tokenSet
+                }
+                seen = again.entry
+            }
+            if let seen, try await !cache.remove(key, expected: seen.raw), let theirs = try await read(key)?.tokenSet, theirs.refreshToken != sent {
+                scheduleTimer(key, theirs)
+                return theirs
+            }
+            unschedule(key)
+            events.emit(.expired(key: key))
+            throw e
         }
-        try await set(key, next, schedule: wanted.contains(key))
+        var data = try JSONValue.object(next.json).jsonData()
+        defer { wipe(&data) }
+        // Write back only over the entry this refresh read. It may have been deleted (signed out, revoked) or
+        // replaced while the request was in flight; then the new tokens are revoked rather than left valid at the OP.
+        while true {
+            if try await cache.replace(key, expected: entry.raw, data, createdAt: entry.createdAt) { break }
+            guard let again = try await read(key) else {
+                await client.revokeQuietly(accessToken: next.accessToken, refreshToken: next.refreshToken)
+                throw OIDCError(kind: .general, "Tokens for \(key) were removed during refresh", code: "no_tokens")
+            }
+            let (latest, latestEntry) = again
+            if latest.refreshToken != sent || latest.accessToken != current.accessToken {
+                // Another writer stored other tokens meanwhile: keep theirs. Ours are not revoked: they may share
+                // a grant with theirs, and revoking a refresh token can end the whole grant (RFC 7009 §2.1).
+                scheduleTimer(key, latest)
+                return latest
+            }
+            // Only its last-used time changed: try again over the entry as it is now.
+            (current, entry) = (latest, latestEntry)
+        }
+        scheduleTimer(key, next)
         events.emit(.refreshed(key: key, tokenSet: next))
         return next
     }
@@ -172,7 +247,7 @@ public actor TokenManager {
 
     private func drop(_ key: String, _ event: Event) async {
         unschedule(key)
-        try? await store.delete(key)
+        try? await cache.delete(key)
         events.emit(event)
     }
 
@@ -210,4 +285,7 @@ public actor TokenManager {
     }
 
     private static func lockName(_ key: String) -> String { "refresh:\(key)" }
+
+    /// How long a refused refresh waits before its second look at the store (seconds).
+    static let rotationGrace: TimeInterval = 0.25
 }

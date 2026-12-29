@@ -78,7 +78,17 @@ public actor KeychainTokenStore: TokenStore {
     public func get(_ key: String) throws -> Data? { try items.get(key) }
     public func set(_ key: String, _ value: Data) throws { try items.set(key, value) }
     public func delete(_ key: String) throws { try items.delete(key) }
+    /// Atomic within this process (the store is an actor); the Keychain has no conditional write, so two
+    /// processes sharing one service are not serialised.
+    public func compareAndSet(_ key: String, expected: Data?, _ next: Data?) throws -> Bool {
+        guard try items.get(key) == expected else { return false }
+        if let next { try items.set(key, next) } else { try items.delete(key) }
+        return true
+    }
     public nonisolated var isPersistent: Bool { true }
+    /// The Keychain encrypts its items at rest. Set ``TokenCacheOptions/keyProvider`` (e.g. `KeychainCacheKeyProvider`)
+    /// to encrypt them as well.
+    public nonisolated var protectsEntriesAtRest: Bool { true }
 }
 
 /// A software DPoP key (``SoftwareSigner``, any of ``dpopAlgorithms``) whose private JWK is kept in the Keychain. Use

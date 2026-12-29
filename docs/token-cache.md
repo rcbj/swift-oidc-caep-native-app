@@ -1,0 +1,95 @@
+---
+title: Token cache security
+---
+
+# Token cache security
+
+`TokenManager` and `AccountManager` keep each account's tokens (access, refresh and ID token, and the validated claims) and the account list in a `TokenStore`. Nothing is cached less than before. This page lists what protects those entries, every option, and its default.
+
+**Every default works with nothing outside the process.** No Keychain entitlement, no code signature, no key service, no shared store and no Shared Signals transmitter is needed. The parts that need one of those are off until the app turns them on.
+
+## Defaults
+
+| Feature | Default | Option |
+|---|---|---|
+| Entries of `MemoryTokenStore` encrypted (AES-256-GCM) | **On.** A random 256-bit key made when the store is made, held in memory only, never written, exported or logged | `TokenCacheOptions.keyProvider` replaces it |
+| Entries of `KeychainTokenStore` encrypted by this library | **Off.** The Keychain encrypts its items at rest itself | `TokenCacheOptions(keyProvider: KeychainCacheKeyProvider())` (Apple platforms) |
+| Entries of an app's own store encrypted | **Off.** Stored unencrypted as before, with one warning per process | `StaticCacheKeyProvider` or `CallbackCacheKeyProvider` |
+| Slot names hashed (never the account key) | **On** | — |
+| Idle timeout | **On**, 24 hours | `TokenCacheOptions.idleTimeout` (0: off) |
+| Absolute lifetime | **On**, 30 days from sign-in | `TokenCacheOptions.absoluteLifetime` (0: off) |
+| One refresh at a time per account, write-back by compare-and-set | **On** | `TokenStore.compareAndSet(_:expected:_:)` |
+| Accounts ended on Shared Signals events | **Off** until the app wires its receiver | `receiver.endsAccounts(accounts)` |
+| DPoP | **Unchanged**: as `OIDCClientOptions.dpop` says (the plist's `DPoP`, default true, for `OIDCAppConfiguration`) | `OIDCClientOptions.dpopMode`: `.asConfigured` (default), `.auto`, `.always` |
+| Redacted `description`, `debugDescription` and reflection | **On** | — |
+| Key and plaintext buffers zeroed after use | **On**, best effort | — |
+| Core dumps off | **Off** (it changes the whole process) | `ProcessHardening.disableCoreDumps()` |
+
+## Encrypted entries
+
+With a key provider, every entry is stored as
+
+```json
+{ "v": 1, "kid": "…", "nonce": "<12 random octets, base64url>", "ct": "<AES-256-GCM ciphertext and tag, base64url>" }
+```
+
+AES-GCM is swift-crypto's (CryptoKit on Apple platforms). A fresh random nonce is drawn for every write. The additional authenticated data is the UTF-8 of `iya-token-cache/v1`, the namespace (`tokens` or `accounts`), the slot name and the `kid`, each preceded by its length as four big-endian octets. So an entry copied into another slot, another namespace or under another key's name does not open.
+
+Inside is a record `{ w, createdAt, lastUsedAt, value }`: `w` is a random write id, so that two writes never produce the same bytes. Without a key provider the record itself is stored.
+
+**An entry that does not open** (altered, written with a key the provider no longer has, or unencrypted where a key is configured) is deleted and read as no session: the person signs in again. It is never an error the app has to handle.
+
+## Key providers
+
+`CacheKeyProvider` has three methods: `current()` (the `CacheKey`, `kid` and `SymmetricKey`, new entries are written with), `byId(_:)` (the key an entry names), and `indexKey()` (the HMAC key slot names are made with; keep it across rotations).
+
+- **`MemoryCacheKeyProvider`**: random keys for the life of the process. `MemoryTokenStore` has its own (`defaultCacheKeyProvider`), so every manager over one `MemoryTokenStore` shares it.
+- **`StaticCacheKeyProvider(currentKid:keys:indexKey:)`**: 32-octet keys from the app's configuration. **Rotation**: add the new key, make it `currentKid`, and keep the old one until its entries are past the absolute lifetime. New entries are written with the current key, and old ones are read with the key they name.
+- **`CallbackCacheKeyProvider(current:byId:indexKey:)`**: the app's own callbacks, for a key management service. The library depends on no KMS SDK.
+- **`KeychainCacheKeyProvider` (opt-in, Apple platforms)**: a key in a Keychain generic-password item, never synchronised, and `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` in the data protection keychain (`useDataProtectionKeychain: true`). With `secureEnclave: .ifAvailable` (the default) the key is stored wrapped by a `SecureEnclave.P256.KeyAgreement` key (P-256 ECDH, HKDF-SHA-256, AES-GCM), so the item is useless off this Mac. `.required` fails without the Secure Enclave; `.never` stores it unwrapped. **It needs a signed app** (and, for the data protection keychain, a `keychain-access-groups` entitlement), which `swift run` and an unsigned build lack. That is why it is not the default. When it cannot read or create its key, every cache read and write throws `cache_key_unavailable` with the cause.
+
+On **Linux** there is no Keychain: the key is always one the app supplies, or `MemoryTokenStore`'s random in-memory key.
+
+## Hashed slot names
+
+A store never sees an account key. The slot is `c1.` followed by the base64url HMAC-SHA-256 of the namespace, a line feed and the key, under `indexKey()`. Without a key provider, SHA-256 is used instead of HMAC.
+
+**Upgrading.** Without a key provider (the `KeychainTokenStore` default, or an app's store), an entry an earlier version wrote under the bare key is moved to its slot the first time it is read, so nobody has to sign in again. With a key provider, such an entry is deleted instead, because it is plaintext: everyone signs in once more.
+
+## Lifetimes
+
+Each entry carries `createdAt` (the sign-in) and `lastUsedAt`. Both are checked at every read, and no timer is involved:
+
+- `idleTimeout`, default 86,400 seconds (24 hours): the time since the entry was last read;
+- `absoluteLifetime`, default 2,592,000 seconds (30 days): the time since sign-in. A refresh does not extend it.
+
+An expired entry is deleted. `TokenManager` emits `.expired`, and `AccountManager` ends the account. `lastUsedAt` is written back at most once a minute, by compare-and-set, so reads stay cheap. The account list holds no token and does not expire.
+
+## Refreshing safely
+
+- **Single flight.** Inside a process, concurrent callers asking for one account's refresh share one token-endpoint request.
+- **Compare-and-set.** The new tokens are written only over the entry the refresh read. `TokenStore.compareAndSet(_:expected:_:)` is atomic in `MemoryTokenStore`, and in `KeychainTokenStore` within one process. The default for an app's own store reads, compares and writes, which is atomic only if one task at a time uses the store. A store several processes share should implement it with a transaction or a conditional write.
+- **Never resurrected.** If the entry was deleted while the request was in flight (signed out, or ended by a security event), the new tokens are revoked and `no_tokens` is thrown.
+- **Rotation elsewhere.** If the provider answers `invalid_grant`, the store is read once more. If another process has already rotated the refresh token, its tokens are used. Otherwise the entry is deleted and the account is signed out. If another writer stored other tokens while this refresh ran, theirs are kept.
+
+## Shared Signals
+
+`AccountManager.applySecurityEvent(_:)` ends every account an event is about. The events are CAEP `session-revoked`, `credential-change` and `token-claims-change`, and RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` and `identifier-changed` (`AccountManager.endingEvents`). An event whose subject names a session ends only the account with that `sid`. Otherwise it ends every account of the subject. The tokens leave the store, so every manager sharing that store loses them. Any other event changes nothing.
+
+It is off until the app wires its receiver:
+
+```swift
+receiver.endsAccounts(accounts)   // beside any handlers of the app's own
+```
+
+## DPoP
+
+The default is unchanged: DPoP is used when `OIDCClientOptions.dpop` is set. `OIDCAppConfiguration` sets it unless the plist's `DPoP` is false. `dpopMode: .auto` turns DPoP on when the provider advertises `dpop_signing_alg_values_supported`. `.always` turns it on regardless. DPoP is not turned on by default because a resource server that does not accept DPoP refuses a DPoP-bound access token. With DPoP, a public client's refresh tokens are bound to the key. The key is held in the Secure Enclave where `preferredDPoPKeyStore()` can create one there.
+
+## Redaction and wiping
+
+`TokenSet`, `AuthorizationTransaction`, `LogoutTransaction`, `DPoPKey`, `SoftwareSigner`, `JWEDecryptionKey`, `CacheKey` and the key providers print `<redacted>` in place of every token, verifier, nonce, state and key. This covers `print`, string interpolation, `String(reflecting:)`, `dump`, and the debugger. The values themselves are unchanged: read them from their properties.
+
+The library zeroes the bytes it owns after use: a serialised token set, a record before and after encryption, the master key it derives keys from, and a deleted `MemoryTokenStore` value. Swift `String`s and copies made by the runtime cannot be reached, so this is best effort. `SymmetricKey` storage is zeroed by swift-crypto.
+
+`ProcessHardening.disableCoreDumps()` sets the core-file limit to zero. It is opt-in, because it changes the whole process. On Linux, `prctl(PR_SET_DUMPABLE, 0)` is a variadic C function that Swift cannot call, so an app that also wants that calls it from C.

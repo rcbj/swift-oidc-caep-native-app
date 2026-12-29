@@ -86,7 +86,7 @@ extension OIDCClient {
         let provider = try validateOpenIDProviderMetadata(metadata)
         var request = clientMetadata
         request["token_endpoint_auth_method"] = "none"
-        if options.dpop != nil, request["dpop_bound_access_tokens"] == nil { request["dpop_bound_access_tokens"] = true }
+        if effectiveDPoP(options, provider) != nil, request["dpop_bound_access_tokens"] == nil { request["dpop_bound_access_tokens"] = true }
         if let e = options.encryption {
             for (k, v) in e.registrationMetadata() where request[k] == nil && (k != "jwks" || request["jwks_uri"] == nil) { request[k] = v }
         }
