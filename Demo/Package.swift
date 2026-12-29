@@ -19,6 +19,11 @@ let package = Package(
     dependencies: [
         .package(name: "swift-oidc-caep-native-app", path: ".."),
         .package(url: "https://github.com/stackotter/swift-cross-ui.git", exact: "0.11.0"),
+        // A constraint only, used by no target. With Swift 6.2 SwiftCrossUI 0.11.0 adds its Android backend
+        // (AndroidKit 0.8, which depends on swift-android-native from 2.0.0), and swift-android-native 2.1.1
+        // added an AndroidMedia target that clashes with AndroidKit's. Keep it below 2.1.1 until AndroidKit
+        // drops its own.
+        .package(url: "https://github.com/swift-android-sdk/swift-android-native.git", "2.0.0"..<"2.1.1"),
     ],
     targets: [
         .executableTarget(
