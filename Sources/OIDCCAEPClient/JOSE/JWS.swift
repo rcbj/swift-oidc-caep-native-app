@@ -64,7 +64,7 @@ struct CompactJWS {
     init(_ token: String) throws {
         let parts = token.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 3 else { throw JOSEError.invalid("Invalid Compact JWS") }
-        guard let h = Base64URL.decode(String(parts[0])), let header = try? JSONValue.parseObject(h) else {
+        guard let h = Base64URL.decode(String(parts[0])), let header = try? parseJOSEObject(h) else {
             throw JOSEError.invalid("Invalid JWS Protected Header")
         }
         guard let payload = Base64URL.decode(String(parts[1])), let signature = Base64URL.decode(String(parts[2])) else {
@@ -77,6 +77,20 @@ struct CompactJWS {
     }
 
     var alg: String? { header.string("alg") }
+}
+
+/// Whether `data` is JSON text as JOSE carries it: UTF-8 (RFC 7515 §4, RFC 7519 §7.2, RFC 8259 §8.1), with no
+/// byte order mark. JSON in UTF-16 or UTF-32, which a JSON decoder may detect and accept on its own, always
+/// has a zero byte (every structural character is ASCII), and UTF-8 JSON text never has one (a control
+/// character in a string must be escaped), so a zero byte refuses it.
+func isJOSEUTF8(_ data: Data) -> Bool {
+    String(data: data, encoding: .utf8) != nil && !data.contains(0) && !data.starts(with: [0xEF, 0xBB, 0xBF])
+}
+
+/// A JOSE header or JWT claims set: a JSON object in UTF-8, refused before it is parsed when it is not.
+func parseJOSEObject(_ data: Data) throws -> JSONObject {
+    guard isJOSEUTF8(data) else { throw JOSEError.invalid("Not UTF-8 JSON") }
+    return try JSONValue.parseObject(data)
 }
 
 /// Decodes a JWS's protected header without verifying anything.
@@ -336,7 +350,9 @@ func verifyJWT(_ token: String, keys: RemoteJWKSet, options o: JWTVerifyOptions)
     }
     guard verified else { throw JOSEError.signatureFailed }
 
-    guard let claims = try? JSONValue.parseObject(jws.payload) else { throw JOSEError.invalid("JWT Claims Set must be a top-level JSON object") }
+    // The claims set must be UTF-8 (RFC 7519 §7.2), checked here for both providers, before it is parsed.
+    guard isJOSEUTF8(jws.payload) else { throw JOSEError.invalid("JWT Claims Set must be UTF-8") }
+    guard let claims = try? parseJOSEObject(jws.payload) else { throw JOSEError.invalid("JWT Claims Set must be a top-level JSON object") }
     try validateClaims(claims, options: o)
     return (jws.header, claims)
 }

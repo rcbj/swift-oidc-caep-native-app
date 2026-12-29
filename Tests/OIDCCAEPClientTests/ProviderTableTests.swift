@@ -185,9 +185,44 @@ final class ProviderTableTests: XCTestCase {
                 let bad = try signJWS(header: ["typ": "secevent+jwt", "kid": kid], claims: claims, signer: signer)
                 let refused = await receiverVerdict(token: bad, jwks: jwks, issuer: issuer, audience: audience,
                                                     now: Date(timeIntervalSince1970: 1797033600))
-                XCTAssertNotNil(refused, "\(alg): kid \(kid) was accepted")
+                XCTAssertEqual(refused?.message, "JWS header kid must be a string", "\(alg): kid \(kid)")
             }
         }
+    }
+
+    /// A claims set must be UTF-8 (RFC 7519 §7.2), on a `standard` row and an `iya` row alike: the same JSON
+    /// in UTF-16 or UTF-32, signed by the right key, is refused before it is parsed, as is a byte order mark.
+    func testAClaimsSetThatIsNotUTF8IsRefusedOnBothRoutes() async throws {
+        let issuer = "https://sts.example.test/realms/interop", audience = "https://receiver.example.test/ssf"
+        let json = "{\"iss\":\"\(issuer)\",\"aud\":\"\(audience)\",\"iat\":1797033600,\"jti\":\"encoding\","
+            + "\"events\":{\"\(CAEP.sessionRevoked)\":{\"event_timestamp\":1797033600}}}"
+        let encodings: [(String, Data)] = [
+            ("UTF-16LE", json.data(using: .utf16LittleEndian)!),
+            ("UTF-16BE", json.data(using: .utf16BigEndian)!),
+            ("UTF-16 with BOM", json.data(using: .utf16)!),
+            ("UTF-32LE", json.data(using: .utf32LittleEndian)!),
+            ("UTF-8 with BOM", Data([0xEF, 0xBB, 0xBF]) + Data(json.utf8)),
+        ]
+        let now = Date(timeIntervalSince1970: 1797033600)
+        for alg in ["ES256", "ML-DSA-65"] {
+            let signer = try SoftwareSigner.generate(alg: alg)
+            var jwk = signer.publicJWK
+            jwk["kid"] = "k1"
+            let jwks: JSONObject = ["keys": [.object(jwk)]]
+            func token(_ payload: Data) throws -> String {
+                let header: JSONObject = ["typ": "secevent+jwt", "alg": .string(alg), "kid": "k1"]
+                let input = Base64URL.encode(try JSONValue.object(header).jsonData()) + "." + Base64URL.encode(payload)
+                return input + "." + Base64URL.encode(try signer.sign(Data(input.utf8)))
+            }
+            let plain = await receiverVerdict(token: try token(Data(json.utf8)), jwks: jwks, issuer: issuer, audience: audience, now: now)
+            XCTAssertNil(plain, "\(alg): the UTF-8 claims set must verify: \(String(describing: plain))")
+            for (name, payload) in encodings {
+                let refused = await receiverVerdict(token: try token(payload), jwks: jwks, issuer: issuer, audience: audience, now: now)
+                XCTAssertEqual(refused?.message, "JWT Claims Set must be UTF-8", "\(alg), \(name)")
+            }
+        }
+        XCTAssertFalse(isJOSEUTF8(json.data(using: .utf16LittleEndian)!))
+        XCTAssertTrue(isJOSEUTF8(Data(json.utf8)))
     }
 
     /// The SET receiver's verdict, as in SignatureVectorTests.

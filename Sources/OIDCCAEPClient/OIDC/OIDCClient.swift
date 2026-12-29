@@ -831,7 +831,7 @@ public final class OIDCClient: Sendable {
         do { plaintext = try decryptJWE(token, keys: e.keys, policy: policy).plaintext } catch let x as JOSEError {
             throw OIDCError.validation("\(what) decryption failed: \(x)", code: code)
         }
-        guard let inner = String(data: plaintext, encoding: .utf8), inner.filter({ $0 == "." }).count == 2, (try? CompactJWS(inner)) != nil else {
+        guard isJOSEUTF8(plaintext), let inner = String(data: plaintext, encoding: .utf8), inner.filter({ $0 == "." }).count == 2, (try? CompactJWS(inner)) != nil else {
             throw OIDCError.validation("The encrypted \(what) does not hold a signed JWT: an unsigned one is refused", code: code)
         }
         return inner
