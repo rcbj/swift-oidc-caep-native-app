@@ -13,14 +13,17 @@ public enum Base64URL {
             .replacingOccurrences(of: "=", with: "")
     }
 
-    /// Decodes base64url. Padding, whitespace and the standard alphabet's `+` and `/` are refused.
+    /// Decodes base64url strictly. Padding, whitespace and the standard alphabet's `+` and `/` are refused, and
+    /// so is a non-canonical encoding: the unused low bits of the last character must be zero (RFC 4648
+    /// §3.5), so that each value has exactly one encoding.
     public static func decode(_ string: String) -> Data? {
         guard string.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) else { return nil }
         var s = string.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
         let remainder = s.count % 4
         if remainder == 1 { return nil }
         if remainder > 0 { s += String(repeating: "=", count: 4 - remainder) }
-        return Data(base64Encoded: s)
+        guard let data = Data(base64Encoded: s), encode(data) == string else { return nil }
+        return data
     }
 }
 

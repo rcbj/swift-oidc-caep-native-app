@@ -36,13 +36,14 @@ final class DPoPSigningTests: XCTestCase {
     }
 
     @discardableResult
-    private func verifyProof(_ proof: String, _ alg: String) throws -> JSONObject {
+    private func verifyProof(_ proof: String, _ alg: String) async throws -> JSONObject {
         let jws = try CompactJWS(proof)
         XCTAssertEqual(jws.header.string("typ"), "dpop+jwt")
         XCTAssertEqual(jws.alg, alg)
         let jwk = jws.header["jwk"]!.objectValue!
         XCTAssertTrue(["d", "p", "q", "dp", "dq", "qi", "k", "priv"].allSatisfy { jwk[$0] == nil }, "\(alg): private members in the proof's jwk")
-        XCTAssertTrue(try VerificationKey(jwk: jwk).verify(alg: alg, signature: jws.signature, input: jws.signingInput), "\(alg): proof does not verify")
+        let verified = await verifyJWSSignature(jwk: jwk, alg: alg, signature: jws.signature, input: jws.signingInput)
+        XCTAssertTrue(verified, "\(alg): proof does not verify")
         if jwk.string("kty") == "AKP" { XCTAssertEqual(jwk.string("alg"), alg) }
         return try JSONValue.parseObject(jws.payload)
     }
@@ -54,7 +55,7 @@ final class DPoPSigningTests: XCTestCase {
             let key = try await DPoPKey.loadOrCreate(store: MemoryKeyStore(), alg: alg)
             XCTAssertEqual(key.alg, alg)
             let proof = try key.proof(method: "POST", url: tokenURL, now: now)
-            let claims = try verifyProof(proof, alg)
+            let claims = try await verifyProof(proof, alg)
             XCTAssertEqual(claims.string("htm"), "POST")
             XCTAssertEqual(claims.string("htu"), tokenURL.absoluteString)
             XCTAssertEqual(jwkThumbprint(try CompactJWS(proof).header["jwk"]!.objectValue!), key.thumbprint)
@@ -66,7 +67,8 @@ final class DPoPSigningTests: XCTestCase {
             if alg == "ML-DSA-65" || alg == "ES256" {
                 let rs = URL(string: "https://as.example.test/oauth2/userinfo")!
                 let withAth = try key.proof(method: "GET", url: rs, accessToken: "outbound-access-token-1", now: now)
-                XCTAssertEqual(try verifyProof(withAth, alg).string("ath"), Base64URL.encode(sha256("outbound-access-token-1")))
+                let athClaims = try await verifyProof(withAth, alg)
+                XCTAssertEqual(athClaims.string("ath"), Base64URL.encode(sha256("outbound-access-token-1")))
                 try artifact("\(alg)--with-ath", ["kind": "dpop", "alg": .string(alg), "now": JSONValue(nowSeconds(now)), "htm": "GET",
                                                   "htu": .string(rs.absoluteString), "access_token": "outbound-access-token-1",
                                                   "proof": .string(withAth), "expect": "accepted"])
@@ -123,18 +125,20 @@ final class DPoPSigningTests: XCTestCase {
     }
 
     /// Every algorithm's key survives its private JWK: same public key, and its signatures verify.
-    func testPrivateJWKRoundTripForEveryAlgorithm() throws {
+    func testPrivateJWKRoundTripForEveryAlgorithm() async throws {
         let input = Data("header.payload".utf8)
         for alg in signingAlgorithms {
             let signer = try SoftwareSigner.generate(alg: alg)
             let again = try SoftwareSigner(jwk: signer.privateJWK, alg: alg.hasPrefix("RS") || alg.hasPrefix("PS") ? alg : nil)
             XCTAssertEqual(signer.publicJWK, again.publicJWK, alg)
             XCTAssertEqual(again.alg, alg)
-            XCTAssertTrue(try VerificationKey(jwk: signer.publicJWK).verify(alg: alg, signature: try again.sign(input), input: input), alg)
+            let verified = await verifyJWSSignature(jwk: signer.publicJWK, alg: alg, signature: try again.sign(input), input: input)
+            XCTAssertTrue(verified, alg)
         }
         // An Ed448 key signs EdDSA (outside DPoP).
         let ed448 = try SoftwareSigner.generate(alg: "EdDSA", curve: "Ed448")
-        XCTAssertTrue(try VerificationKey(jwk: ed448.publicJWK).verify(alg: "EdDSA", signature: try ed448.sign(input), input: input))
+        let ed448Verified = await verifyJWSSignature(jwk: ed448.publicJWK, alg: "EdDSA", signature: try ed448.sign(input), input: input)
+        XCTAssertTrue(ed448Verified)
     }
 
     /// The ECDSA composites sign the -07 encoding (0x04 || x || y in pub, DER ECDSA half), and their -03 private key loads.
@@ -220,12 +224,13 @@ final class DPoPSigningTests: XCTestCase {
     }
 
     /// The guard: every algorithm offered for signing has a passing sign+verify test (the tests above iterate this list).
-    func testEveryOfferedSigningAlgorithmIsVerifiable() throws {
+    func testEveryOfferedSigningAlgorithmIsVerifiable() async throws {
         let input = Data("guard".utf8)
-        let failures = try signingAlgorithms.filter { alg in
+        var failures: [String] = []
+        for alg in signingAlgorithms {
             let s = try SoftwareSigner.generate(alg: alg)
-            let ok = try VerificationKey(jwk: s.publicJWK).verify(alg: alg, signature: try s.sign(input), input: input)
-            return !(asymmetricJWSAlgorithms.contains(alg) && ok)
+            let ok = await verifyJWSSignature(jwk: s.publicJWK, alg: alg, signature: try s.sign(input), input: input)
+            if !(asymmetricJWSAlgorithms.contains(alg) && ok) { failures.append(alg) }
         }
         XCTAssertEqual(failures, [], "offered for signing without a passing sign+verify")
     }

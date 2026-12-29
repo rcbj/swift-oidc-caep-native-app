@@ -3,7 +3,7 @@
 #
 # Runs the library's test suite, and builds the library and the demo app for macOS.
 #
-#   linux   `docker build --target test .` in the Swift 6.1 image: the XCTest suite, then the C symbol-prefix check, against the strict
+#   linux   `docker build --target test .` in the Swift 6.2 image: the XCTest suite, then the C symbol-prefix check, against the strict
 #           in-memory OpenID Provider and SSF transmitter in Tests/OIDCCAEPClientTests. Everything but the
 #           Apple-only pieces (ASWebAuthenticationSession, Keychain, Secure Enclave) is covered here.
 #   macos   `swift test` and the C symbol-prefix check (scripts/check-c-symbols.sh), then a debug
@@ -30,7 +30,7 @@ concurrency:
 
 jobs:
   linux:
-    name: Library tests (Linux, Swift 6.1)
+    name: Library tests (Linux, Swift 6.2)
     runs-on: ubuntu-latest
     steps:
       - name: Check out
@@ -45,6 +45,14 @@ jobs:
     steps:
       - name: Check out
         uses: actions/checkout@v7
+
+      # jwt-kit 5.9 needs the Swift 6.2 toolchain, which is Xcode 26; the image's default Xcode may be older.
+      - name: Select Xcode 26
+        run: |
+          set -euo pipefail
+          xcode="$(ls -d /Applications/Xcode_26*.app | sort -V | tail -n 1)"
+          echo "Using ${xcode}"
+          sudo xcode-select -s "${xcode}/Contents/Developer"
 
       - name: Toolchain
         id: toolchain

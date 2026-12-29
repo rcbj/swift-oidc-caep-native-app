@@ -7,7 +7,7 @@ Starts the latest main branch of iya-sts in memory mode, with persistence and
 clustering off and no request workers, unless IYA_STS_URL is already set.
 Writes an OIDCConfiguration.plist for it, registers that client with
 scripts/register-iya-sts-client.mjs in a Node container, and runs
-Tests/OIDCCAEPClientTests/LiveIyaSTSTests.swift in the swift:6.1-noble
+Tests/OIDCCAEPClientTests/LiveIyaSTSTests.swift in the swift:6.2-noble
 container. That test signs in through the library (OIDCClient with PAR, PKCE
 and DPoP, AccountManager, LoopbackWebAuthenticator on the plist's loopback
 redirect URI), with only the browser replaced by an HTTP walk of iya-sts's
@@ -21,7 +21,7 @@ TrustSystemRoots false): the self-signed root of the chain iya-sts publishes at
 GET /tls/server-certificate. That one bootstrap fetch is not verified; every
 request the library makes is. InsecureSkipTLSVerification is never set.
 
-The unit suite stays `docker run --rm -v "$PWD":/pkg -w /pkg swift:6.1-noble
+The unit suite stays `docker run --rm -v "$PWD":/pkg -w /pkg swift:6.2-noble
 swift test`, which skips the live test. This file is the live half. It uses the
 host's Python (standard library only) and Docker; Swift and Node never run on
 the host. The checkout is mounted read-only and copied inside the container, so
@@ -64,7 +64,7 @@ CREDENTIAL_CHANGE = CAEP + "credential-change"
 SESSION_REVOKED = CAEP + "session-revoked"
 FORBIDDEN_PORTS = {3000, 8081, *range(18481, 18496)}
 PROTECTED_CONTAINERS = {"iya-sts-live-main", "iya-sts-live-probe"}
-SWIFT_IMAGE = os.environ.get("LIVE_SWIFT_IMAGE") or "swift:6.1-noble"
+SWIFT_IMAGE = os.environ.get("LIVE_SWIFT_IMAGE") or "swift:6.2-noble"
 NODE_IMAGE = os.environ.get("LIVE_NODE_IMAGE") or "node:24.22.1-bookworm-slim"
 _CERT = re.compile(r"-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----")
 

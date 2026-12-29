@@ -18,7 +18,7 @@ In `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/rcbj/swift-oidc-caep-native-app.git", from: "0.1.0"),
+    .package(url: "https://github.com/rcbj/swift-oidc-caep-native-app.git", from: "0.2.0"),
 ],
 targets: [
     .target(name: "MyApp", dependencies: [
@@ -59,8 +59,8 @@ The demo's settings are in [`Demo/Sources/CAEPDemo/Resources/OIDCConfiguration.p
 On a Linux desktop (GNOME, KDE):
 
 ```sh
-install/appimage-docker.sh                 # builds dist/CAEP_Demo-0.1.0-x86_64.AppImage in Docker
-./dist/CAEP_Demo-0.1.0-x86_64.AppImage
+install/appimage-docker.sh                 # builds dist/CAEP_Demo-0.2.0-x86_64.AppImage in Docker
+./dist/CAEP_Demo-0.2.0-x86_64.AppImage
 ```
 
 [Linux and macOS](docs/linux.md) lists every difference between the two, including TLS trust settings for a provider with a private CA (`TrustedCertificates`, `InsecureSkipTLSVerification`).
@@ -73,7 +73,7 @@ What this library verifies, what it signs, and what it encrypts or decrypts is i
 
 ```sh
 swift test                                                                    # macOS
-docker run --rm -v "$PWD":/pkg -w /pkg swift:6.1-noble swift test             # Linux
+docker run --rm -v "$PWD":/pkg -w /pkg swift:6.2-noble swift test             # Linux
 python3 scripts/live_iya_sts.py                                               # live, against a fresh iya-sts
 ```
 
