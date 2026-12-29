@@ -17,6 +17,9 @@ enum CacheRead: Sendable {
     case none
     /// Past its idle timeout or absolute lifetime; it has been deleted.
     case expired
+    /// Written with a key this process does not have (yet, or any longer). Not a session here, and not to be
+    /// deleted or written over: a process holding that key still reads it.
+    case unreadable
     case entry(CacheEntry)
 }
 
@@ -52,16 +55,18 @@ struct SecureCache: Sendable {
         return "c1." + Base64URL.encode(Data(SHA256.hash(data: input)))
     }
 
-    func read(_ key: String) async throws -> CacheRead {
+    /// `touch`: this read is a use (the app asked for the entry), so it may move `lastUsedAt` on. A background
+    /// refresh's reads are not, so they leave the idle timeout running.
+    func read(_ key: String, touch: Bool = true) async throws -> CacheRead {
         let slot = try await slot(key)
         guard let raw = try await store.get(slot) else {
             try await adoptLegacy(key, slot: slot)
-            return try await readSlot(slot, raw: try await store.get(slot))
+            return try await readSlot(slot, raw: try await store.get(slot), touch: touch)
         }
-        return try await readSlot(slot, raw: raw)
+        return try await readSlot(slot, raw: raw, touch: touch)
     }
 
-    private func readSlot(_ slot: String, raw: Data?) async throws -> CacheRead {
+    private func readSlot(_ slot: String, raw: Data?, touch: Bool) async throws -> CacheRead {
         guard let raw else { return .none }
         // A key provider that fails (the Keychain locked, a KMS down) throws from open() and deletes nothing.
         let entry: CacheEntry
@@ -71,7 +76,7 @@ struct SecureCache: Sendable {
         case .unknownKey:
             // Written with a key this process does not have (yet, or any longer): a miss, never a deletion, so a
             // rolling rotation in which some processes hold the new key first loses nobody's session.
-            return .none
+            return .unreadable
         case .malformed:
             // Altered, forged, or plaintext where entries are encrypted: never accepted, and removed.
             _ = try? await store.compareAndSet(slot, expected: raw, nil)
@@ -82,7 +87,7 @@ struct SecureCache: Sendable {
             _ = try? await store.compareAndSet(slot, expected: raw, nil)
             return .expired
         }
-        if t - entry.lastUsedAt >= Self.touchInterval {
+        if touch, t - entry.lastUsedAt >= Self.touchInterval {
             // Cheap reads: one write a minute at most, and none at all when another write got there first.
             if let next = try? await seal(slot, payload: entry.payload, createdAt: entry.createdAt, lastUsedAt: t),
                (try? await store.compareAndSet(slot, expected: raw, next)) == true {
@@ -116,10 +121,11 @@ struct SecureCache: Sendable {
     }
 
     /// Replaces the entry read as `expected` (its `raw`), and nothing else: false when it was changed or deleted since.
-    func replace(_ key: String, expected: Data, _ payload: Data, createdAt: Double) async throws -> Bool {
+    /// The entry keeps the `createdAt` and `lastUsedAt` given: a refresh is not a use.
+    func replace(_ key: String, expected: Data, _ payload: Data, createdAt: Double, lastUsedAt: Double) async throws -> Bool {
         let slot = try await slot(key)
-        let t = now().timeIntervalSince1970
-        return try await store.compareAndSet(slot, expected: expected, try await seal(slot, payload: payload, createdAt: createdAt, lastUsedAt: t))
+        return try await store.compareAndSet(slot, expected: expected,
+                                             try await seal(slot, payload: payload, createdAt: createdAt, lastUsedAt: lastUsedAt))
     }
 
     /// Deletes the entry read as `expected`, and nothing written since: false when it was changed or deleted.

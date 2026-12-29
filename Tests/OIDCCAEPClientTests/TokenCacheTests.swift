@@ -149,8 +149,12 @@ final class TokenCacheTests: XCTestCase {
         XCTAssertEqual(kid, "k2")
         let gone = TokenManager(client: client, store: store, autoRefresh: false,
                                 cache: TokenCacheOptions(keyProvider: try staticProvider(current: "k3", kids: ["k3"])))
-        let unreadable = try await gone.get("k")
-        XCTAssertNil(unreadable, "an entry under a kid this process lacks is no session")
+        do {
+            _ = try await gone.get("k")
+            XCTFail("an entry under a kid this process lacks was read")
+        } catch let e as OIDCError {
+            XCTAssertEqual(e.code, "cache_entry_unreadable", "an entry under a kid this process lacks is reported, not taken for none")
+        }
         let kept = await store.values.count
         XCTAssertEqual(kept, 1, "and is kept: a process that has the key still reads it (rolling rotation)")
         let stillThere = try await after.get("k")
@@ -273,6 +277,22 @@ final class TokenCacheTests: XCTestCase {
         clock.advance(400 * 86_400)
         let read = try await tokens.get("k")
         XCTAssertEqual(read, ts)
+    }
+
+    func testARefreshIsNotAUseSoTheIdleTimeoutRunsOn() async throws {
+        let op = StubOP()
+        await op.configure { $0.refreshIDToken = false }
+        let clock = TestClock()
+        let client = try await makeClient(op, dpop: false) { $0.now = { clock.now } }
+        let ts = try await client.authorize(using: StubBrowser(op: op)).tokenSet
+        let tokens = TokenManager(client: client, store: MemoryTokenStore(), autoRefresh: false)
+        try await tokens.set("k", ts)
+        clock.advance(23 * 3600)
+        let refreshed = try await tokens.refresh("k")
+        XCTAssertNotEqual(refreshed.accessToken, ts.accessToken)
+        clock.advance(3600 + 1)
+        let read = try await tokens.get("k")
+        XCTAssertNil(read, "24 hours without a use: the refresh in between did not count as one")
     }
 
     // MARK: 6: refresh
@@ -440,6 +460,117 @@ final class TokenCacheTests: XCTestCase {
         }
     }
 
+    func testAnAccountListUnderAKeyThisProcessLacksIsNeitherEmptiedNorWrittenOver() async throws {
+        let op = StubOP()
+        let store = PlainAppStore()
+        let client = try await makeClient(op)
+        func manager(_ provider: StaticCacheKeyProvider) async throws -> AccountManager {
+            AccountManager(client: client, options: AccountManagerOptions(store: store, cache: TokenCacheOptions(keyProvider: provider)))
+        }
+        // The first process to have the new key (k2) signs alice in.
+        let rotated = try await manager(try staticProvider(current: "k2", kids: ["k1", "k2"])).restore()
+        let alice = try await rotated.signIn(using: StubBrowser(op: op)).account
+        let before = await store.values
+        // A process still on k1 alone cannot read the list: restore says so, and nothing in the store changes.
+        let lagging = try await manager(try staticProvider())
+        do {
+            _ = try await lagging.restore()
+            XCTFail("an unreadable list was taken for an empty one")
+        } catch let e as OIDCError {
+            XCTAssertEqual(e.code, "cache_entry_unreadable")
+        }
+        let after = await store.values
+        XCTAssertEqual(after, before, "the lagging process deleted or wrote nothing")
+        let tokens = try await rotated.tokens.get(alice.key)
+        XCTAssertNotNil(tokens)
+        let status = await rotated.get(alice.key)?.status
+        XCTAssertEqual(status, .signedIn)
+    }
+
+    func testTokensUnderAKeyThisProcessLacksAreNotDeletedOnActivation() async throws {
+        let op = StubOP()
+        let store = PlainAppStore()
+        let client = try await makeClient(op)
+        let old = try staticProvider()
+        let first = try await AccountManager(client: client, options: AccountManagerOptions(store: store, cache: TokenCacheOptions(keyProvider: old))).restore()
+        let alice = try await first.signIn(using: StubBrowser(op: op)).account
+        await first.close()
+        // Another process, already on k2, refreshes alice's tokens: they are now under k2, the list still under k1.
+        let rotated = TokenManager(client: client, store: store, autoRefresh: false,
+                                   cache: TokenCacheOptions(keyProvider: try staticProvider(current: "k2", kids: ["k1", "k2"])))
+        _ = try await rotated.refresh(alice.key)
+        let errors = Locked<[String]>([])
+        let lagging = AccountManager(client: client, options: AccountManagerOptions(store: store, cache: TokenCacheOptions(keyProvider: old)))
+        let sub = lagging.events.subscribe { if case .activationError(_, let e) = $0 { errors.withLock { $0.append(e.code ?? "") } } }
+        defer { sub.cancel() }
+        _ = try await lagging.restore()
+        XCTAssertEqual(errors.current, ["cache_entry_unreadable"])
+        let held = try await rotated.get(alice.key)
+        XCTAssertNotNil(held, "the tokens were left for the processes that hold k2")
+        let status = await lagging.get(alice.key)?.status
+        XCTAssertEqual(status, .signedIn, "not marked tokens-missing")
+        let relisted = try await AccountManager(client: client, options: AccountManagerOptions(store: store, cache: TokenCacheOptions(keyProvider: old))).restore()
+        let stored = await relisted.get(alice.key)?.status
+        XCTAssertNotEqual(stored, .tokensMissing)
+    }
+
+    func testAnEventEndsAnAccountAnotherManagerAddedAfterThisOneRestored() async throws {
+        let op = StubOP()
+        let store = MemoryTokenStore()
+        let client = try await makeClient(op)
+        let listening = try await AccountManager(client: client, options: AccountManagerOptions(store: store)).restore()
+        let other = try await AccountManager(client: client, options: AccountManagerOptions(store: store)).restore()
+        let alice = try await other.signIn(using: StubBrowser(op: op)).account
+        let ended = try await listening.applySecurityEvent(event(CAEP.sessionRevoked, Subject.issSub(ISSUER, "user-1")))
+        XCTAssertEqual(ended.map(\.key), [alice.key])
+        let left = try await other.tokens.get(alice.key)
+        XCTAssertNil(left)
+    }
+
+    #if canImport(Security)
+    func testKeychainCompareAndSetIsAtomicAcrossStoreInstances() async throws {
+        let service = "oidc-caep-client.tests.cas-" + Base64URL.encode(secureRandom(6))
+        let a = KeychainTokenStore(service: service)
+        let b = KeychainTokenStore(service: service)
+        for round in 0..<10 {
+            let start = Data("round-\(round)".utf8)
+            try await a.set("k", start)
+            let gate = Gate()
+            let wins = try await withThrowingTaskGroup(of: Bool.self) { group -> Int in
+                for i in 0..<8 {
+                    let store = i % 2 == 0 ? a : b
+                    group.addTask {
+                        await gate.wait()
+                        return try await store.compareAndSet("k", expected: start, Data("w-\(round)-\(i)".utf8))
+                    }
+                }
+                await gate.open()
+                var n = 0
+                for try await won in group where won { n += 1 }
+                return n
+            }
+            XCTAssertEqual(wins, 1, "round \(round): exactly one writer replaced the value it read")
+        }
+        try await a.delete("k")
+    }
+
+    #if canImport(CryptoKit)
+    func testRequiredSecureEnclaveRefusesAnUnwrappedKeyItem() async throws {
+        let service = "oidc-caep-client.tests.cache-key-" + Base64URL.encode(secureRandom(6))
+        let unwrapped = KeychainCacheKeyProvider(service: service, secureEnclave: .never)
+        _ = try await unwrapped.current()
+        let required = KeychainCacheKeyProvider(service: service, secureEnclave: .required)
+        do {
+            _ = try await required.current()
+            XCTFail(".required used an unwrapped key")
+        } catch let e as OIDCError {
+            XCTAssertEqual(e.code, "cache_key_unavailable")
+        }
+        try await unwrapped.delete()
+    }
+    #endif
+    #endif
+
     // MARK: 7: DPoP modes
 
     func testDPoPModes() async throws {
@@ -485,9 +616,18 @@ final class TokenCacheTests: XCTestCase {
         var providerDump = ""
         dump(provider, to: &providerDump)
         dump(cacheKey, to: &providerDump)
-        for text in [cacheKey.description, String(reflecting: cacheKey), provider.description, providerDump] {
+        let callback = CallbackCacheKeyProvider(current: { cacheKey }, byId: { _ in cacheKey }, indexKey: { provider.indexKey() })
+        dump(callback, to: &providerDump)
+        var texts = [cacheKey.description, String(reflecting: cacheKey), provider.description, callback.description, String(reflecting: callback), providerDump]
+        #if canImport(Security) && canImport(CryptoKit)
+        let keychain = KeychainCacheKeyProvider(service: "never-written", secureEnclave: .never)
+        dump(keychain, to: &providerDump)
+        texts += [keychain.description, String(reflecting: keychain), providerDump]
+        #endif
+        for text in texts {
             XCTAssertFalse(text.contains(raw))
         }
+        XCTAssertTrue(callback.description.contains("redacted"))
     }
 
     // MARK: 9: hardening

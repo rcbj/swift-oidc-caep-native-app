@@ -181,17 +181,16 @@ public actor AccountManager {
             }
         }
         if !restored {
+            // A list under a cache key this process lacks (a rotation in progress) is not an empty list: nothing is
+            // restored and nothing written over it, and restore() can be called again once the key is here.
+            let stored = try await storedAccounts()
             restored = true
-            if case .entry(let entry) = try await listCache.read(options.storeKey), let saved = try? JSONValue.parseObject(entry.payload),
-               let list = saved["accounts"] {
-                let decoded = (try? JSONDecoder().decode([Account].self, from: try list.jsonData())) ?? []
-                accounts = Dictionary(decoded.map { ($0.key, $0) }, uniquingKeysWith: { _, b in b })
-            }
+            if let stored { accounts = Dictionary(stored.map { ($0.key, $0) }, uniquingKeysWith: { _, b in b }) }
             let forgetBefore = now.addingTimeInterval(-options.rememberSignedOutDays * 86_400)
             accounts = accounts.filter { !($0.value.status == .signedOut && ($0.value.changedAt ?? .distantPast) < forgetBefore) }
             try await persist()
         }
-        if case .entry(let entry) = try await listCache.read(activeStoreKey), let remembered = String(data: entry.payload, encoding: .utf8),
+        if case .entry(let entry) = try await listCache.read(activeStoreKey, touch: false), let remembered = String(data: entry.payload, encoding: .utf8),
            accounts[remembered] != nil {
             do { try await activateInternal(remembered) } catch {
                 events.emit(.activationError(get(remembered), .wrap(error)))
@@ -477,6 +476,8 @@ public actor AccountManager {
     public func applySecurityEvent(_ event: SecurityEvent) async throws -> [Account] {
         guard Self.endingEvents.contains(event.type), let subject = event.subject else { return [] }
         let reason = event.reasonUser?["en"] ?? Self.defaultReason(event.name)
+        // The stored list, not only this manager's copy: another manager over the store may have added the account.
+        await adoptStoredAccounts()
         var ended: [Account] = []
         for a in accountsForSubject(subject) where a.status == .signedIn || a.status == .tokensMissing {
             if let after = try await end(a.key, reason: reason) { ended.append(after) }
@@ -587,7 +588,29 @@ public actor AccountManager {
     }
 
     /// Writes the account list. The snapshot is taken under the lock, so the last write is the latest list.
+    /// The account list as stored: nil when there is none; throws `cache_entry_unreadable` when it is under a
+    /// cache key this process does not have.
+    private func storedAccounts() async throws -> [Account]? {
+        switch try await listCache.read(options.storeKey, touch: false) {
+        case .entry(let entry):
+            guard let saved = try? JSONValue.parseObject(entry.payload), let list = saved["accounts"] else { return nil }
+            return (try? JSONDecoder().decode([Account].self, from: try list.jsonData())) ?? []
+        case .unreadable:
+            throw TokenManager.unreadable(options.storeKey)
+        case .none, .expired:
+            return nil
+        }
+    }
+
+    /// Accounts another manager over the same store has added since this one restored.
+    private func adoptStoredAccounts() async {
+        guard let stored = try? await storedAccounts() else { return }
+        for a in stored where accounts[a.key] == nil { accounts[a.key] = a }
+    }
+
+    /// Writes the account list; never over a list this process cannot read (another process's cache key).
     private func persist() async throws {
+        if case .unreadable = try await listCache.read(options.storeKey, touch: false) { throw TokenManager.unreadable(options.storeKey) }
         try await persistLock.withLock("accounts") {
             let snapshot = await self.list()
             let data = try JSONEncoder().encode(snapshot)

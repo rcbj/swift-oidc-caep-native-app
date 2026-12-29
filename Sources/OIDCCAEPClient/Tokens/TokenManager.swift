@@ -96,17 +96,25 @@ public actor TokenManager {
         timers.removeValue(forKey: key)?.task.cancel()
     }
 
-    /// The cached tokens (possibly expired) for `key`.
+    /// The cached tokens (possibly expired) for `key`. Throws `cache_entry_unreadable` when the entry was
+    /// written with a cache key this process does not have (during a key rotation): it is not a session here,
+    /// and it is left alone for the processes that hold that key.
     public func get(_ key: String) async throws -> TokenSet? {
         try await read(key)?.tokenSet
     }
 
+    static func unreadable(_ key: String) -> OIDCError {
+        OIDCError(kind: .general, "The cached entry for \(key) is under a cache key this process does not have", code: "cache_entry_unreadable")
+    }
+
     /// The entry and the version it was read as. An expired entry is deleted, unscheduled and reported as
-    /// `.expired`, and read as none.
-    private func read(_ key: String) async throws -> (tokenSet: TokenSet, entry: CacheEntry)? {
-        switch try await cache.read(key) {
+    /// `.expired`, and read as none. `touch` false: not a use (a background refresh), so the idle timeout runs on.
+    private func read(_ key: String, touch: Bool = true) async throws -> (tokenSet: TokenSet, entry: CacheEntry)? {
+        switch try await cache.read(key, touch: touch) {
         case .none:
             return nil
+        case .unreadable:
+            throw Self.unreadable(key)
         case .expired:
             unschedule(key)
             events.emit(.expired(key: key))
@@ -153,7 +161,7 @@ public actor TokenManager {
     }
 
     private func performRefresh(_ key: String) async throws -> TokenSet {
-        guard let before = try await get(key) else { throw OIDCError(kind: .general, "No tokens cached for \(key)", code: "no_tokens") }
+        guard let before = try await read(key, touch: false)?.tokenSet else { throw OIDCError(kind: .general, "No tokens cached for \(key)", code: "no_tokens") }
         do {
             return try await locks.withLock(Self.lockName(key)) { try await self.refreshHoldingLock(key, before: before) }
         } catch {
@@ -165,7 +173,7 @@ public actor TokenManager {
     }
 
     private func refreshHoldingLock(_ key: String, before: TokenSet) async throws -> TokenSet {
-        guard let read0 = try await read(key) else { throw OIDCError(kind: .general, "Tokens for \(key) were removed", code: "no_tokens") }
+        guard let read0 = try await read(key, touch: false) else { throw OIDCError(kind: .general, "Tokens for \(key) were removed", code: "no_tokens") }
         var (current, entry) = read0
         // Another refresh (here, or in another process sharing the store) may have finished while this one waited.
         if current.accessToken != before.accessToken, !current.isExpired(skew: refreshSkew, now: now) {
@@ -184,16 +192,25 @@ public actor TokenManager {
             var seen: CacheEntry?
             for attempt in 0..<2 {
                 if attempt > 0 { try? await Task.sleep(nanoseconds: UInt64(Self.rotationGrace * 1_000_000_000)) }
-                guard let again = try await read(key) else { break }
+                guard let again = try await read(key, touch: false) else { break }
                 if again.tokenSet.refreshToken != sent {
                     scheduleTimer(key, again.tokenSet)
                     return again.tokenSet
                 }
                 seen = again.entry
             }
-            if let seen, try await !cache.remove(key, expected: seen.raw), let theirs = try await read(key)?.tokenSet, theirs.refreshToken != sent {
-                scheduleTimer(key, theirs)
-                return theirs
+            // Delete the entry while it still holds the refused token; a concurrent write of its last-used time
+            // only means trying again, and another writer's tokens are kept.
+            var attempts = 0
+            while let current = seen, attempts < 8 {
+                attempts += 1
+                if try await cache.remove(key, expected: current.raw) { break }
+                guard let again = try await read(key, touch: false) else { break }
+                if again.tokenSet.refreshToken != sent {
+                    scheduleTimer(key, again.tokenSet)
+                    return again.tokenSet
+                }
+                seen = again.entry
             }
             unschedule(key)
             events.emit(.expired(key: key))
@@ -204,8 +221,8 @@ public actor TokenManager {
         // Write back only over the entry this refresh read. It may have been deleted (signed out, revoked) or
         // replaced while the request was in flight; then the new tokens are revoked rather than left valid at the OP.
         while true {
-            if try await cache.replace(key, expected: entry.raw, data, createdAt: entry.createdAt) { break }
-            guard let again = try await read(key) else {
+            if try await cache.replace(key, expected: entry.raw, data, createdAt: entry.createdAt, lastUsedAt: entry.lastUsedAt) { break }
+            guard let again = try await read(key, touch: false) else {
                 await client.revokeQuietly(accessToken: next.accessToken, refreshToken: next.refreshToken)
                 throw OIDCError(kind: .general, "Tokens for \(key) were removed during refresh", code: "no_tokens")
             }
@@ -230,7 +247,8 @@ public actor TokenManager {
     @discardableResult
     public func delete(_ key: String, revoke: Bool = false) async throws -> TokenSet? {
         let held = try await locks.withLock(Self.lockName(key)) { () -> TokenSet? in
-            let held = try await self.get(key)
+            // Unreadable here (another process's key) is still removed: a delete is a sign-out or a revocation.
+            let held = try? await self.get(key)
             await self.drop(key, .removed(key: key))
             return held
         }

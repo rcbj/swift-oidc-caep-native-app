@@ -96,7 +96,7 @@ public struct StaticCacheKeyProvider: CacheKeyProvider, CustomStringConvertible,
 
 /// Keys from the application's own callbacks, e.g. a KMS that unwraps a data key. The library depends on no KMS
 /// SDK: the callbacks are the app's. Cache what they return where the KMS is slow; they are called per entry.
-public struct CallbackCacheKeyProvider: CacheKeyProvider {
+public struct CallbackCacheKeyProvider: CacheKeyProvider, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     let currentKey: @Sendable () async throws -> CacheKey
     let keyById: @Sendable (String) async throws -> CacheKey?
     let index: @Sendable () async throws -> SymmetricKey
@@ -111,6 +111,9 @@ public struct CallbackCacheKeyProvider: CacheKeyProvider {
     public func current() async throws -> CacheKey { try await currentKey() }
     public func byId(_ kid: String) async throws -> CacheKey? { try await keyById(kid) }
     public func indexKey() async throws -> SymmetricKey { try await index() }
+    public var description: String { "CallbackCacheKeyProvider(keys: <redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: ["keys": "<redacted>"]) }
 }
 
 /// Token cache settings shared by ``TokenManager`` and ``AccountManager``. Every default needs nothing outside
