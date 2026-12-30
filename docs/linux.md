@@ -20,7 +20,7 @@ This page lists every difference, for the library and for the demo app.
 | **Sign-in window** | `SystemWebAuthenticator`: `ASWebAuthenticationSession`, a sheet over the app using the default browser's session | `LoopbackWebAuthenticator`: the default browser, opened with `xdg-open`, in its own window or tab |
 | **Redirect URI** | Private-use scheme: `net.rcbj.caepdemo:/callback` (RFC 8252 §7.1) | Loopback: `http://127.0.0.1:53682/callback` (RFC 8252 §7.3) |
 | **Post-logout redirect URI** | `net.rcbj.caepdemo:/logged-out` | `http://127.0.0.1:53682/logged-out` |
-| **Token cache** | Keychain (`KeychainTokenStore`): encrypted at rest, kept across launches | Memory (`MemoryTokenStore`): cleared when the app quits |
+| **Token cache** | Keychain (`KeychainTokenStore`): encrypted at rest, kept across launches; `KeychainCacheKeyProvider` (opt-in, signed apps) encrypts the entries too | Memory (`MemoryTokenStore`): cleared when the app quits, entries encrypted with a random in-memory key |
 | **DPoP key** | Secure Enclave (`SecureEnclaveKeyStore`, non-extractable) when the Mac has one, else Keychain (`KeychainKeyStore`) | Memory (`MemoryKeyStore`): a new key every launch |
 | **After a restart** | Every account is still signed in | Accounts must sign in again |
 | **HTTP** | `URLSession` | `URLSession`. With `TrustedCertificates` or `InsecureSkipTLSVerification` set, the system's `curl` |
@@ -143,11 +143,11 @@ Differences in the Linux (GTK) front end:
 ### From the AppImage
 
 ```sh
-install/appimage-docker.sh                  # no Swift needed: builds in the Swift 6.1 Ubuntu 22.04 image
-./dist/CAEP_Demo-0.1.0-x86_64.AppImage
+install/appimage-docker.sh                  # no Swift needed: builds in the Swift 6.2 Ubuntu 22.04 image
+./dist/CAEP_Demo-0.2.0-x86_64.AppImage
 ```
 
-`install/appimage.sh` builds the image directly where Swift 6.1 and `libgtk-4-dev` are installed; the AppImage workflow runs it on every push and uploads the result as the `caep-demo-x86_64` artifact.
+`install/appimage.sh` builds the image directly where Swift 6.2 and `libgtk-4-dev` are installed; the AppImage workflow runs it on every push and uploads the result as the `caep-demo-x86_64` artifact.
 
 - **What it contains:** the demo and every library it needs besides the system C library and the host OpenGL loader. The Swift runtime is linked in statically.
 - **Where it runs:** it uses the glibc of the machine that built it, so the CI copy runs on Ubuntu 22.04 and newer.
@@ -156,7 +156,7 @@ install/appimage-docker.sh                  # no Swift needed: builds in the Swi
 ### From source
 
 ```sh
-sudo apt install libgtk-4-dev            # and Swift 6.1 from swift.org
+sudo apt install libgtk-4-dev            # and Swift 6.2 from swift.org
 cd Demo && swift run CAEPDemo
 ```
 

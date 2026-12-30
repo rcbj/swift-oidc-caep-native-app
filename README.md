@@ -18,7 +18,7 @@ In `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/rcbj/swift-oidc-caep-native-app.git", from: "0.1.0"),
+    .package(url: "https://github.com/rcbj/swift-oidc-caep-native-app.git", from: "0.2.0"),
 ],
 targets: [
     .target(name: "MyApp", dependencies: [
@@ -45,6 +45,8 @@ let tokens = try await accounts.getTokenSet()                      // refreshed 
 
 Every JWS algorithm iya-sts signs is verified except HS*; see [Signature algorithms](docs/algorithms.md#signature-algorithms).
 
+Cached tokens are named by a keyed hash, expire after 24 hours idle or 30 days, and in memory are encrypted with a random per-process key; every option and default is in [Token cache security](docs/token-cache.md).
+
 See [Building a native macOS app](Documentation/native-app-guide.md) for the walkthrough and the [API reference](Documentation/reference.md) for every option.
 
 ## Run the demo
@@ -59,8 +61,8 @@ The demo's settings are in [`Demo/Sources/CAEPDemo/Resources/OIDCConfiguration.p
 On a Linux desktop (GNOME, KDE):
 
 ```sh
-install/appimage-docker.sh                 # builds dist/CAEP_Demo-0.1.0-x86_64.AppImage in Docker
-./dist/CAEP_Demo-0.1.0-x86_64.AppImage
+install/appimage-docker.sh                 # builds dist/CAEP_Demo-0.2.0-x86_64.AppImage in Docker
+./dist/CAEP_Demo-0.2.0-x86_64.AppImage
 ```
 
 [Linux and macOS](docs/linux.md) lists every difference between the two, including TLS trust settings for a provider with a private CA (`TrustedCertificates`, `InsecureSkipTLSVerification`).
@@ -73,7 +75,7 @@ What this library verifies, what it signs, and what it encrypts or decrypts is i
 
 ```sh
 swift test                                                                    # macOS
-docker run --rm -v "$PWD":/pkg -w /pkg swift:6.1-noble swift test             # Linux
+docker run --rm -v "$PWD":/pkg -w /pkg swift:6.2-noble swift test             # Linux
 python3 scripts/live_iya_sts.py                                               # live, against a fresh iya-sts
 ```
 

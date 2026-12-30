@@ -5,11 +5,34 @@
 import Foundation
 import Security
 
+/// One lock per Keychain item (service, access group, account) for the whole process, so that every
+/// ``KeychainItems`` naming an item — every ``KeychainTokenStore`` instance, however many `defaultTokenStore()`
+/// made — serialises its reads and writes of it, and a compare-and-set is atomic across them.
+private let keychainItemLocks = Locked<[String: NSLock]>([:])
+
 /// Generic-password items of one Keychain service.
 struct KeychainItems: Sendable {
     let service: String
     let accessGroup: String?
     let useDataProtectionKeychain: Bool
+
+    /// The process-wide lock of one item.
+    func itemLock(_ account: String) -> NSLock {
+        let name = [service, accessGroup ?? "", useDataProtectionKeychain ? "dp" : "file", account].joined(separator: "\u{0}")
+        return keychainItemLocks.withLock { locks -> NSLock in
+            if let held = locks[name] { return held }
+            let made = NSLock()
+            locks[name] = made
+            return made
+        }
+    }
+
+    private func withItemLock<T>(_ account: String, _ body: () throws -> T) rethrows -> T {
+        let lock = itemLock(account)
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
+    }
 
     private func query(_ account: String) -> [String: Any] {
         var q: [String: Any] = [
@@ -23,6 +46,28 @@ struct KeychainItems: Sendable {
     }
 
     func get(_ account: String) throws -> Data? {
+        try withItemLock(account) { try getUnlocked(account) }
+    }
+
+    func set(_ account: String, _ value: Data) throws {
+        try withItemLock(account) { try setUnlocked(account, value) }
+    }
+
+    func delete(_ account: String) throws {
+        try withItemLock(account) { try deleteUnlocked(account) }
+    }
+
+    /// Writes `next` (deletes when nil) only if the item is exactly `expected` (absent when nil). Atomic among
+    /// every user of the item in this process; another process using the same item is not serialised.
+    func compareAndSet(_ account: String, expected: Data?, _ next: Data?) throws -> Bool {
+        try withItemLock(account) {
+            guard try getUnlocked(account) == expected else { return false }
+            if let next { try setUnlocked(account, next) } else { try deleteUnlocked(account) }
+            return true
+        }
+    }
+
+    private func getUnlocked(_ account: String) throws -> Data? {
         var q = query(account)
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -33,7 +78,7 @@ struct KeychainItems: Sendable {
         return result as? Data
     }
 
-    func set(_ account: String, _ value: Data) throws {
+    private func setUnlocked(_ account: String, _ value: Data) throws {
         var attributes: [String: Any] = [kSecValueData as String: value]
         if useDataProtectionKeychain { attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly }
         let status = SecItemUpdate(query(account) as CFDictionary, attributes as CFDictionary)
@@ -46,7 +91,7 @@ struct KeychainItems: Sendable {
         }
     }
 
-    func delete(_ account: String) throws {
+    private func deleteUnlocked(_ account: String) throws {
         let status = SecItemDelete(query(account) as CFDictionary)
         if status != errSecItemNotFound { try check(status, "delete") }
     }
@@ -78,7 +123,17 @@ public actor KeychainTokenStore: TokenStore {
     public func get(_ key: String) throws -> Data? { try items.get(key) }
     public func set(_ key: String, _ value: Data) throws { try items.set(key, value) }
     public func delete(_ key: String) throws { try items.delete(key) }
+    /// Serialised among every `KeychainTokenStore` in this process that names the same item (a process-wide lock
+    /// per service, access group and account), so a write-back over an item another instance deleted is refused.
+    /// The Keychain has no conditional write: this is as atomic as its reads, which in the file-based login keychain
+    /// may briefly lag an update, and two processes sharing one service are not serialised.
+    public func compareAndSet(_ key: String, expected: Data?, _ next: Data?) throws -> Bool {
+        try items.compareAndSet(key, expected: expected, next)
+    }
     public nonisolated var isPersistent: Bool { true }
+    /// The Keychain encrypts its items at rest. Set ``TokenCacheOptions/keyProvider`` (e.g. `KeychainCacheKeyProvider`)
+    /// to encrypt them as well.
+    public nonisolated var protectsEntriesAtRest: Bool { true }
 }
 
 /// A software DPoP key (``SoftwareSigner``, any of ``dpopAlgorithms``) whose private JWK is kept in the Keychain. Use

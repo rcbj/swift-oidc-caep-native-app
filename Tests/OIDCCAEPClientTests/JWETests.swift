@@ -241,6 +241,11 @@ final class JWETests: XCTestCase {
         await op.configure { $0.encryptIDToken = { try testEncryptJWE(Data($0.utf8), to: pub, alg: "HPKE-15", enc: nil) } }
         client = try await makeClient(op)
         await XCTAssertThrowsCode("invalid_id_token") { try await client.authorize(using: StubBrowser(op: op)) }
+        // Encrypted, but the signed JWT inside is UTF-16, not UTF-8.
+        op = StubOP()
+        await op.configure { $0.encryptIDToken = { try testEncryptJWE($0.data(using: .utf16LittleEndian)!, to: pub, alg: "HPKE-15", enc: nil) } }
+        client = try await encryptedClient(op, key, "HPKE-15", nil)
+        await XCTAssertThrowsCode("invalid_id_token") { try await client.authorize(using: StubBrowser(op: op)) }
         // Encrypted, but the content is the bare claims (not a signed JWT).
         op = StubOP()
         await op.configure { $0.encryptIDToken = { try testEncryptJWE(try CompactJWS($0).payload, to: pub, alg: "HPKE-15", enc: nil) } }

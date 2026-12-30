@@ -56,7 +56,7 @@ The identity provider is usually both the OpenID provider and the SSF transmitte
 
 ## 2. Add the package
 
-**With Xcode:** choose **File → Add Package Dependencies…**, enter `https://github.com/rcbj/swift-oidc-caep-native-app.git`, choose a version rule (for example *Up to Next Minor Version* from `0.1.0`), and add the **OIDCCAEPClient** library to your app target.
+**With Xcode:** choose **File → Add Package Dependencies…**, enter `https://github.com/rcbj/swift-oidc-caep-native-app.git`, choose a version rule (for example *Up to Next Minor Version* from `0.2.0`), and add the **OIDCCAEPClient** library to your app target.
 
 **With `Package.swift`:**
 
@@ -68,7 +68,7 @@ let package = Package(
     name: "MyApp",
     platforms: [.macOS(.v13)],
     dependencies: [
-        .package(url: "https://github.com/rcbj/swift-oidc-caep-native-app.git", from: "0.1.0"),
+        .package(url: "https://github.com/rcbj/swift-oidc-caep-native-app.git", from: "0.2.0"),
     ],
     targets: [
         .executableTarget(
@@ -80,7 +80,7 @@ let package = Package(
 )
 ```
 
-`from: "0.1.0"` accepts every later version below 1.0.0. While the version is 0.x, a new minor version may change the API; use `.upToNextMinor(from: "0.1.0")` to stay on 0.1. The package needs macOS 13 or later and Swift 5.9 or later. Its only package dependency is [swift-crypto](https://github.com/apple/swift-crypto), which is CryptoKit on Apple platforms. The signature algorithms CryptoKit lacks (ES256K, Ed448, ML-DSA, SLH-DSA and the composite ML-DSA algorithms) come from C code vendored in the package and compiled with it; see the reference's *Signature algorithms*.
+`from: "0.2.0"` accepts every later version below 1.0.0. While the version is 0.x, a new minor version may change the API; use `.upToNextMinor(from: "0.2.0")` to stay on 0.1. The package needs macOS 13 or later and the Swift 6.2 toolchain (Xcode 26) or later. Its package dependencies are [swift-crypto](https://github.com/apple/swift-crypto), which is CryptoKit on Apple platforms, and [jwt-kit](https://github.com/vapor/jwt-kit), which verifies the classical JWS algorithms (RS*, PS*, ES256/384/512, EdDSA with Ed25519). The signature algorithms CryptoKit lacks (ES256K, Ed448, ML-DSA, SLH-DSA and the composite ML-DSA algorithms) come from C code vendored in the package and compiled with it; see the reference's *Signature algorithms*.
 
 ## 3. Register the app at the identity provider
 
@@ -398,7 +398,7 @@ Each account has its own stream at the transmitter: iya-sts gives a stream creat
 - **`onDeactivate`** runs when it stops being active. Stop polling; its stream keeps queueing.
 - **`onLeave`** runs when it is signed out or ended, while its tokens still work. Delete its stream.
 
-The receiver's handlers call `accounts.end(_:reason:)` to end the account an event is about. That runs `onLeave` and `onDeactivate` **while the handler is still running**. Calling `SSFReceiver.stop()` there is safe: from inside a handler it returns at once, and the poll running the handler sends the last acknowledgements when it finishes.
+`receiver.endsAccounts(accounts)` ends the accounts that CAEP session-revoked, credential-change and token-claims-change, and RISC sessions-revoked, account-disabled, account-purged, credential-compromise and identifier-changed events are about, beside your own handlers ([Token cache security](../docs/token-cache.md#shared-signals)). It is off until you call it. Otherwise, the receiver's handlers call `accounts.end(_:reason:)` to end the account an event is about. That runs `onLeave` and `onDeactivate` **while the handler is still running**. Calling `SSFReceiver.stop()` there is safe: from inside a handler it returns at once, and the poll running the handler sends the last acknowledgements when it finishes.
 
 ```swift
 import OIDCCAEPClient

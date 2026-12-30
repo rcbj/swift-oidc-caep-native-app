@@ -64,7 +64,7 @@ struct CompactJWS {
     init(_ token: String) throws {
         let parts = token.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 3 else { throw JOSEError.invalid("Invalid Compact JWS") }
-        guard let h = Base64URL.decode(String(parts[0])), let header = try? JSONValue.parseObject(h) else {
+        guard let h = Base64URL.decode(String(parts[0])), let header = try? parseJOSEObject(h) else {
             throw JOSEError.invalid("Invalid JWS Protected Header")
         }
         guard let payload = Base64URL.decode(String(parts[1])), let signature = Base64URL.decode(String(parts[2])) else {
@@ -77,6 +77,20 @@ struct CompactJWS {
     }
 
     var alg: String? { header.string("alg") }
+}
+
+/// Whether `data` is JSON text as JOSE carries it: UTF-8 (RFC 7515 §4, RFC 7519 §7.2, RFC 8259 §8.1), with no
+/// byte order mark. JSON in UTF-16 or UTF-32, which a JSON decoder may detect and accept on its own, always
+/// has a zero byte (every structural character is ASCII), and UTF-8 JSON text never has one (a control
+/// character in a string must be escaped), so a zero byte refuses it.
+func isJOSEUTF8(_ data: Data) -> Bool {
+    String(data: data, encoding: .utf8) != nil && !data.contains(0) && !data.starts(with: [0xEF, 0xBB, 0xBF])
+}
+
+/// A JOSE header or JWT claims set: a JSON object in UTF-8, refused before it is parsed when it is not.
+func parseJOSEObject(_ data: Data) throws -> JSONObject {
+    guard isJOSEUTF8(data) else { throw JOSEError.invalid("Not UTF-8 JSON") }
+    return try JSONValue.parseObject(data)
 }
 
 /// Decodes a JWS's protected header without verifying anything.
@@ -157,27 +171,15 @@ enum VerificationKey {
         }
     }
 
-    /// Verifies `signature` over `input` with algorithm `alg`. A key of the wrong type for `alg` fails.
+    /// The `iya` provider's verification of `signature` over `input` with algorithm `alg`: the rows of
+    /// Providers.swift that jwt-kit does not provide (secp256k1, Ed448, the RFC 9864 name `Ed25519`, ML-DSA,
+    /// SLH-DSA and the composites). A key of the wrong type for `alg`, or a `standard` row, fails here: the
+    /// classical algorithms are jwt-kit's (StandardJOSE.swift), reached through verifyJWSSignature.
     func verify(alg: String, signature: Data, input: Data) -> Bool {
         switch (self, alg) {
-        case (.rsa(let key), "RS256"): return rsa(key, signature, SHA256.hash(data: input), .insecurePKCS1v1_5)
-        case (.rsa(let key), "RS384"): return rsa(key, signature, SHA384.hash(data: input), .insecurePKCS1v1_5)
-        case (.rsa(let key), "RS512"): return rsa(key, signature, SHA512.hash(data: input), .insecurePKCS1v1_5)
-        case (.rsa(let key), "PS256"): return rsa(key, signature, SHA256.hash(data: input), .PSS)
-        case (.rsa(let key), "PS384"): return rsa(key, signature, SHA384.hash(data: input), .PSS)
-        case (.rsa(let key), "PS512"): return rsa(key, signature, SHA512.hash(data: input), .PSS)
-        case (.p256(let key), "ES256"):
-            guard signature.count == 64, let sig = try? P256.Signing.ECDSASignature(rawRepresentation: signature) else { return false }
-            return key.isValidSignature(sig, for: SHA256.hash(data: input))
-        case (.p384(let key), "ES384"):
-            guard signature.count == 96, let sig = try? P384.Signing.ECDSASignature(rawRepresentation: signature) else { return false }
-            return key.isValidSignature(sig, for: SHA384.hash(data: input))
-        case (.p521(let key), "ES512"):
-            guard signature.count == 132, let sig = try? P521.Signing.ECDSASignature(rawRepresentation: signature) else { return false }
-            return key.isValidSignature(sig, for: SHA512.hash(data: input))
         case (.secp256k1(let key), "ES256K"):
             return es256kVerify(publicKey: key, message: input, signature: signature)
-        case (.ed25519(let key), "EdDSA"), (.ed25519(let key), "Ed25519"):
+        case (.ed25519(let key), "Ed25519"):
             return signature.count == 64 && key.isValidSignature(signature, for: input)
         case (.ed448(let key), "EdDSA"):
             return ed448Verify(publicKey: key, message: input, signature: signature)
@@ -187,10 +189,28 @@ enum VerificationKey {
             return false
         }
     }
+}
 
-    private func rsa<D: Digest>(_ key: _RSA.Signing.PublicKey, _ signature: Data, _ digest: D, _ padding: _RSA.Signing.Padding) -> Bool {
-        key.isValidSignature(_RSA.Signing.RSASignature(rawRepresentation: signature), for: digest, padding: padding)
+/// Verifies one JWS signature with `jwk`, through the provider Providers.swift names for `alg` and the
+/// key. The key is checked first, the same way for both providers (`VerificationKey(jwk:)`: RSA 2048 bits or
+/// more, a valid point, an AKP key of the right length), and must fit `alg`.
+func verifyJWSSignature(jwk: JSONObject, alg: String, signature: Data, input: Data) async -> Bool {
+    guard isUsableKey(jwk, for: alg), let key = try? VerificationKey(jwk: jwk) else { return false }
+    switch jwsVerificationProvider(alg: alg, jwk: jwk) {
+    case .standard: return await StandardJWS.verifySignature(jwk: jwk, alg: alg, signature: signature, input: input)
+    case .iya: return key.verify(alg: alg, signature: signature, input: input)
+    case nil: return false
     }
+}
+
+/// `jwk(_:isUsableFor:)` without `use`, `key_ops` and `alg` (which select keys from a JWKS): the key type
+/// and curve only, for a key that arrives on its own (a DPoP proof's `jwk`).
+private func isUsableKey(_ key: JSONObject, for alg: String) -> Bool {
+    var bare = key
+    bare["use"] = nil
+    bare["key_ops"] = nil
+    if bare.string("kty") != "AKP" { bare["alg"] = nil }
+    return jwk(bare, isUsableFor: alg)
 }
 
 /// Whether a JWK can be used to verify a signature made with `alg` (its `kty`, `crv`, `use`, `alg` and `key_ops`).
@@ -309,16 +329,30 @@ func verifyJWT(_ token: String, keys: RemoteJWKSet, options o: JWTVerifyOptions)
     guard o.algorithms.contains(alg) else { throw JOSEError.algNotAllowed("\"alg\" (Algorithm) Header Parameter value not allowed") }
     if jws.header["crit"] != nil { throw JOSEError.notSupported("Extension Header Parameter in crit is not recognized") }
     if jws.header["b64"] != nil { throw JOSEError.notSupported("b64 is not supported") }
+    // A `kid` that is present must be a string (RFC 7515 §4.1.4), whichever provider would verify.
+    if let kid = jws.header["kid"], kid.stringValue == nil { throw JOSEError.invalid("JWS header kid must be a string") }
 
     let candidates = try await keys.candidates(for: jws.header)
     var verified = false
     for jwk in candidates {
+        // The key is checked the same way whichever provider verifies (RSA 2048 bits or more, valid points).
         guard let key = try? VerificationKey(jwk: jwk) else { continue }
-        if key.verify(alg: alg, signature: jws.signature, input: jws.signingInput) { verified = true; break }
+        switch jwsVerificationProvider(alg: alg, jwk: jwk) {
+        case .standard:
+            verified = await StandardJWS.verify(token: token, jwk: jwk, alg: alg, signingInput: jws.signingInput,
+                                                signature: jws.signature, payload: jws.payload)
+        case .iya:
+            verified = key.verify(alg: alg, signature: jws.signature, input: jws.signingInput)
+        case nil:
+            verified = false
+        }
+        if verified { break }
     }
     guard verified else { throw JOSEError.signatureFailed }
 
-    guard let claims = try? JSONValue.parseObject(jws.payload) else { throw JOSEError.invalid("JWT Claims Set must be a top-level JSON object") }
+    // The claims set must be UTF-8 (RFC 7519 §7.2), checked here for both providers, before it is parsed.
+    guard isJOSEUTF8(jws.payload) else { throw JOSEError.invalid("JWT Claims Set must be UTF-8") }
+    guard let claims = try? parseJOSEObject(jws.payload) else { throw JOSEError.invalid("JWT Claims Set must be a top-level JSON object") }
     try validateClaims(claims, options: o)
     return (jws.header, claims)
 }

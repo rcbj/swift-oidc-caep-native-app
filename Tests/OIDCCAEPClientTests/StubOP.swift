@@ -149,6 +149,8 @@ actor StubOP: HTTPTransport {
     }
 
     var queuedCount: Int { queued.count }
+    /// Stops sending the queued SETs again, as a transmitter that gave up on them.
+    func dropQueued() { queued.removeAll() }
     var streamCount: Int { streams.count }
     func stream(_ id: String) -> JSONObject? { streams[id] }
 
@@ -211,7 +213,7 @@ actor StubOP: HTTPTransport {
             return try json(["keys": [.object(k)]])
         case ("POST", "/par"):
             guard form.get("client_id") == CLIENT_ID else { return try oauthError("invalid_client", 401) }
-            if let failure = try checkDPoP(request, htm: "POST", accessToken: nil) { return failure }
+            if let failure = try await checkDPoP(request, htm: "POST", accessToken: nil) { return failure }
             parRequests.append(form)
             let uri = "urn:ietf:params:oauth:request_uri:\(randomToken())"
             parRequestsByURI[uri] = form
@@ -220,7 +222,7 @@ actor StubOP: HTTPTransport {
             tokenRequests += 1
             if tokenDelay > 0 { try await Task.sleep(nanoseconds: tokenDelay) }
             guard form.get("client_id") == CLIENT_ID else { return try oauthError("invalid_client", 401) }
-            if let failure = try checkDPoP(request, htm: "POST", accessToken: nil) { return failure }
+            if let failure = try await checkDPoP(request, htm: "POST", accessToken: nil) { return failure }
             let jkt = try request.headers["dpop"].map { try proofJkt($0) }
             switch form.get("grant_type") {
             case "authorization_code":
@@ -241,7 +243,7 @@ actor StubOP: HTTPTransport {
                 return try oauthError("unsupported_grant_type")
             }
         case ("GET", "/userinfo"):
-            guard let (token, grant) = try authorizedGrant(request) else {
+            guard let (token, grant) = try await authorizedGrant(request) else {
                 return HTTPResponse(url: url, status: 401, headers: ["www-authenticate": "DPoP error=\"invalid_token\""])
             }
             _ = token
@@ -262,7 +264,7 @@ actor StubOP: HTTPTransport {
             reg["client_id"] = .string(CLIENT_ID)
             return try json(.object(reg), 201)
         case ("POST", "/ssf/streams"):
-            guard try authorizedGrant(request) != nil else { return try oauthError("invalid_token", 401) }
+            guard try await authorizedGrant(request) != nil else { return try oauthError("invalid_token", 401) }
             if streams.count >= maxStreams { return try oauthError("access_denied", 403) }
             let id = "stream-\(streams.count + 1)"
             var s = body
@@ -272,7 +274,7 @@ actor StubOP: HTTPTransport {
             streams[id] = s
             return try json(.object(s), 201)
         case ("GET", "/ssf/streams"):
-            guard try authorizedGrant(request) != nil else { return try oauthError("invalid_token", 401) }
+            guard try await authorizedGrant(request) != nil else { return try oauthError("invalid_token", 401) }
             if let id = FormParameters(parsing: url.query ?? "").get("stream_id") {
                 guard let s = streams[id] else { return try oauthError("not_found", 404) }
                 return try json(.object(s))
@@ -297,7 +299,7 @@ actor StubOP: HTTPTransport {
             return HTTPResponse(url: url, status: 204)
         default:
             if request.method == "POST", path.hasPrefix("/ssf/poll/") {
-                guard try authorizedGrant(request) != nil else { return try oauthError("invalid_token", 401) }
+                guard try await authorizedGrant(request) != nil else { return try oauthError("invalid_token", 401) }
                 let ack = body["ack"]?.stringArrayValue ?? []
                 acks += ack
                 for (k, v) in body["setErrs"]?.objectValue ?? [:] { setErrs[k] = v }
@@ -338,21 +340,21 @@ actor StubOP: HTTPTransport {
     }
 
     /// The grant behind the request's access token, with its DPoP proof checked when it is DPoP-bound.
-    private func authorizedGrant(_ request: HTTPRequest) throws -> (String, Grant)? {
+    private func authorizedGrant(_ request: HTTPRequest) async throws -> (String, Grant)? {
         let auth = request.headers["authorization"] ?? ""
         let parts = auth.split(separator: " ", maxSplits: 1).map(String.init)
         guard parts.count == 2, let grant = accessTokens[parts[1]] else { return nil }
         if let jkt = grant.jkt {
             guard parts[0] == "DPoP", let proof = request.headers["dpop"], try proofJkt(proof) == jkt else { return nil }
-            let claims = try verifyProof(proof, htm: request.method, url: request.url)
+            let claims = try await verifyProof(proof, htm: request.method, url: request.url)
             guard claims.string("ath") == Base64URL.encode(sha256(parts[1])) else { return nil }
         } else if parts[0] != "Bearer" { return nil }
         return (parts[1], grant)
     }
 
-    private func checkDPoP(_ request: HTTPRequest, htm: String, accessToken: String?) throws -> HTTPResponse? {
+    private func checkDPoP(_ request: HTTPRequest, htm: String, accessToken: String?) async throws -> HTTPResponse? {
         guard let proof = request.headers["dpop"] else { return nil }
-        let claims = try verifyProof(proof, htm: htm, url: request.url)
+        let claims = try await verifyProof(proof, htm: htm, url: request.url)
         if requireDPoPNonce, claims.string("nonce") != dpopNonce {
             return HTTPResponse(url: request.url, status: 400, headers: ["dpop-nonce": dpopNonce, "content-type": "application/json"],
                                 body: Data(#"{"error":"use_dpop_nonce"}"#.utf8))
@@ -360,11 +362,12 @@ actor StubOP: HTTPTransport {
         return nil
     }
 
-    private func verifyProof(_ proof: String, htm: String, url: URL) throws -> JSONObject {
+    private func verifyProof(_ proof: String, htm: String, url: URL) async throws -> JSONObject {
         let jws = try CompactJWS(proof)
         guard jws.header.string("typ") == "dpop+jwt", let jwk = jws.header["jwk"]?.objectValue else { throw StubError("bad proof header") }
-        let key = try VerificationKey(jwk: jwk)
-        guard key.verify(alg: jws.alg ?? "", signature: jws.signature, input: jws.signingInput) else { throw StubError("bad proof signature") }
+        guard await verifyJWSSignature(jwk: jwk, alg: jws.alg ?? "", signature: jws.signature, input: jws.signingInput) else {
+            throw StubError("bad proof signature")
+        }
         let claims = try JSONValue.parseObject(jws.payload)
         guard claims.string("htm") == htm, claims.string("htu") == htuOf(url), claims.string("jti") != nil else { throw StubError("bad proof claims") }
         return claims

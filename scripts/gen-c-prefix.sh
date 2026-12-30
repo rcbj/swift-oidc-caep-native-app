@@ -18,7 +18,7 @@
 #
 # Needs a C compiler and nm (cc or clang, nm; or set CC/NM). scripts/vendor-c-crypto.sh runs it after
 # every refresh. Without a local toolchain, run it in the test image:
-#   docker run --rm -v "$PWD":/src -w /src swift:6.1-noble scripts/gen-c-prefix.sh
+#   docker run --rm -v "$PWD":/src -w /src swift:6.2-noble scripts/gen-c-prefix.sh
 # scripts/check-c-symbols.sh (run by the unit suite and the macOS CI job) fails if any global
 # symbol of the built target still lacks the prefix.
 set -eu

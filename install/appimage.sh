@@ -9,7 +9,7 @@
 # statically. The result uses the glibc of the machine that builds it. GitHub
 # Actions builds on Ubuntu 22.04, so that artifact runs on Ubuntu 22.04 and
 # newer. On a machine without Swift, install/appimage-docker.sh runs this
-# script in the Swift 6.1 Ubuntu 22.04 image.
+# script in the Swift 6.2 Ubuntu 22.04 image.
 set -eu
 
 cd "$(dirname "$0")/.."
