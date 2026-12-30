@@ -1133,10 +1133,10 @@ final class TokenCacheTests: XCTestCase {
     // MARK: Review fixes: removals that keep failing, push, sign-out without an index key, refused refresh
 
     /// A receiver over `op` whose own bearer token is a separate sign-in, so it outlives the accounts it ends.
-    private func receiver(_ op: StubOP, clock: TestClock, maxTracked: Int = 10_000) async throws -> SSFReceiver {
+    private func receiver(_ op: StubOP, clock: TestClock, maxTracked: Int = 10_000, jtiCacheSize: Int = 10_000) async throws -> SSFReceiver {
         let (client, ts) = try await signedIn(op)
         return SSFReceiver(SSFReceiverConfiguration(transmitterIssuer: ISSUER, authorization: .oidc(client) { ts },
-                                                    pollInterval: 3600, maxTrackedRemovalFailures: maxTracked,
+                                                    pollInterval: 3600, maxTrackedRemovalFailures: maxTracked, jtiCacheSize: jtiCacheSize,
                                                     transport: op, onEventReceived: nil, now: { clock.now }))
     }
 
@@ -1248,6 +1248,69 @@ final class TokenCacheTests: XCTestCase {
         pending = await rx.pendingRemovalCount
         XCTAssertEqual(pending, 0)
         await lagging.close()
+
+        // The same, with alice signed in again after the first failure: the evicted SET's capture names the old
+        // marker, so the new sign-in is kept. A capture made afresh at the retry would have deleted it.
+        op = StubOP()
+        (lagging, rotated, alice) = try await aliceUnderAKeyTheManagerLacks(op)
+        clock = TestClock()
+        rx = try await receiver(op, clock: clock, maxTracked: 1)
+        rx.endsAccounts(lagging)
+        _ = try await op.queueSET(type: CAEP.sessionRevoked, payload: [:], subId: Subject.issSub(ISSUER, "user-1"), jti: "first")
+        _ = try await rx.start(catchUp: true)
+        await rx.stop()
+        let again = try await unwrapped(await rotated.get(alice.key))
+        try await rotated.set(alice.key, again)
+        _ = try await op.queueSET(type: CAEP.sessionRevoked, payload: [:], subId: Subject.issSub(ISSUER, "user-1"), jti: "second")
+        try await rx.poll()
+        let newer = try await rotated.get(alice.key)
+        XCTAssertNotNil(newer, "the sign-in made after the first failure is kept")
+        pending = await rx.pendingRemovalCount
+        XCTAssertEqual(pending, 0, "and the evicted SET's retry is done, not a failure")
+        await lagging.close()
+    }
+
+    func testAPushedSetSentAgainAfterItWasRefusedAddsNoSecondRetryEntry() async throws {
+        let store = FailingDeletesStore()
+        let (op, accounts, alice, bob) = try await aliceAndBobOver(store)
+        try await accounts.activate(bob.key)
+        let clock = TestClock()
+        // A replay cache of one, so the refused SET's jti is forgotten and it is checked again when it comes back.
+        let rx = try await receiver(op, clock: clock, jtiCacheSize: 1)
+        rx.endsAccounts(accounts)
+        _ = try await rx.start(catchUp: true)
+        await rx.stop()
+        await store.failDeletes(of: [plainTokenSlot(alice.key)])
+        let token = try await op.makeSET(type: CAEP.sessionRevoked, subId: Subject.issSub(ISSUER, "user-1"), jti: "pushed")
+        _ = try? await rx.receiveSet(token)
+        clock.advance(901)
+        _ = try? await rx.receiveSet(token)
+        var pending = await rx.pendingRemovalCount
+        XCTAssertEqual(pending, 1)
+        let other = try await op.makeSET(type: CAEP.sessionRevoked, subId: Subject.issSub(ISSUER, "user-9"))
+        _ = try await rx.receiveSet(other)
+        do {
+            _ = try await rx.receiveSet(token)
+            XCTFail("a refused SET sent again was answered as received")
+        } catch let e as OIDCError {
+            XCTAssertEqual(e.code, "removal_failed")
+        }
+        pending = await rx.pendingRemovalCount
+        XCTAssertEqual(pending, 1, "still one retry entry")
+        await accounts.close()
+    }
+
+    func testTheRetryLifetimeUsesTheLongestAbsoluteLifetimeNoted() async throws {
+        let rx = SSFReceiver(SSFReceiverConfiguration(transmitterIssuer: ISSUER, removalRedeliveryWindow: 100, transport: StubOP(),
+                                                      onEventReceived: nil))
+        rx.noteRemovalAbsoluteLifetime(1000)
+        rx.noteRemovalAbsoluteLifetime(500)
+        rx.noteRemovalAbsoluteLifetime(1000)
+        var lifetime = await rx.pendingRemovalLifetime
+        XCTAssertEqual(lifetime, 100 + 1000 + 60)
+        rx.noteRemovalAbsoluteLifetime(0)
+        lifetime = await rx.pendingRemovalLifetime
+        XCTAssertEqual(lifetime, 100 + 30 * 86_400 + 60, "a cache with the absolute lifetime off counts as 30 days")
     }
 
     func testOnLeaveRunsOncePerAccountForASetNotAtEachRedelivery() async throws {
@@ -1320,6 +1383,21 @@ final class TokenCacheTests: XCTestCase {
         _ = try await accounts.signOut(alice.key, revoke: false, endSession: false)
         let after = await accounts.get(alice.key)?.status
         XCTAssertEqual(after, .signedOut)
+
+        // Forgetting it needs the slot too, and leaves the list as it was when the slot cannot be found.
+        broken.withLock { $0 = true }
+        do {
+            try await accounts.forget(alice.key)
+            XCTFail("a forget that could not find the slot succeeded")
+        } catch let e as OIDCError {
+            XCTAssertEqual(e.code, "cache_key_unavailable")
+        }
+        let listed = await accounts.get(alice.key)
+        XCTAssertNotNil(listed)
+        broken.withLock { $0 = false }
+        try await accounts.forget(alice.key)
+        let forgotten = await accounts.get(alice.key)
+        XCTAssertNil(forgotten)
         await accounts.close()
     }
 

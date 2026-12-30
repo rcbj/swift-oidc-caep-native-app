@@ -104,7 +104,7 @@ Once wired:
 
 An app's own sign-out (`TokenManager.delete`, `AccountManager.signOut`, `forget`) never fails on a key problem. The slot's name comes from the index key alone, so the entry is deleted without being decrypted: under a key this process lacks, or with a key provider that cannot open it. Revocation at the provider then needs the tokens, so it is skipped for such an entry.
 
-The one exception is an index key that cannot be had: without it the slot cannot be found, so the sign-out throws `cache_key_unavailable`, announces nothing as removed and leaves the account's status as it was. A store that fails the delete throws the same way.
+The one exception is an index key that cannot be had: without it the slot cannot be found, so the sign-out throws `cache_key_unavailable`, announces nothing as removed and leaves the account's status as it was. A store that fails the delete throws too (an item already gone is not a failure). `forget` deletes the tokens before it takes the account off the list, so either failure leaves the list as it was.
 
 ## DPoP
 

@@ -286,8 +286,9 @@ private final class HandlerRegistry: @unchecked Sendable {
         var byType: [String: [SecurityEventHandler]] = [:]
         /// This library's own removals (``SSFReceiver/endsAccounts(_:)``), run before any handler of the app's.
         var removals: [String: [RemovalHandler]] = [:]
-        /// The longest absolute lifetime of the token caches the removals end sessions in (0: one is off).
-        var removalAbsoluteLifetimes: [TimeInterval] = []
+        /// The longest absolute lifetime of the token caches the removals end sessions in (one that is off counts
+        /// as 30 days); nil until one is noted. A running maximum, so wiring the same manager again costs nothing.
+        var removalAbsoluteLifetime: TimeInterval?
         var any: [SecurityEventHandler] = []
         var unhandled: [SecurityEventHandler] = []
         var errors: [SSFErrorHandler] = []
@@ -337,6 +338,9 @@ public actor SSFReceiver {
     private var removalFirstFailure: [String: TrackedRemoval] = [:]
     /// Oldest first, for evicting from `removalFirstFailure`.
     private var removalFailureOrder: [String] = []
+    /// Pushed SETs already refused onto the local retry list (bounded like that list, oldest first out).
+    private var refusedPushes: Set<String> = []
+    private var refusedPushOrder: [String] = []
     private var pendingRemovals: [PendingRemoval] = []
     /// The retry budget ran out with entries left; logged once until a pass gets through the list again.
     private var retryBudgetLogged = false
@@ -383,7 +387,8 @@ public actor SSFReceiver {
     /// A handler for any event type URI (CAEP, RISC, or your own).
     /// The token cache absolute lifetime of a set of removals, for the local retry list's default lifetime.
     nonisolated func noteRemovalAbsoluteLifetime(_ lifetime: TimeInterval) {
-        handlers.state.withLock { $0.removalAbsoluteLifetimes.append(lifetime) }
+        let effective = lifetime > 0 ? lifetime : 30 * 86_400
+        handlers.state.withLock { $0.removalAbsoluteLifetime = max($0.removalAbsoluteLifetime ?? 0, effective) }
     }
 
     /// The default lifetime of a local retry: the redelivery window, plus the absolute lifetime (30 days when it
@@ -396,8 +401,8 @@ public actor SSFReceiver {
     /// (one that is off counts as 30 days).
     var pendingRemovalLifetime: TimeInterval {
         if let configured = configuration.pendingRemovalLifetime { return configured }
-        let lifetimes = handlers.state.current.removalAbsoluteLifetimes.map { $0 > 0 ? $0 : 30 * 86_400 }
-        return Self.defaultPendingRemovalLifetime(window: configuration.removalRedeliveryWindow, absoluteLifetime: lifetimes.max() ?? 0)
+        return Self.defaultPendingRemovalLifetime(window: configuration.removalRedeliveryWindow,
+                                                  absoluteLifetime: handlers.state.current.removalAbsoluteLifetime ?? 0)
     }
 
     /// This library's own removal for an event type, run before every handler of the app's.
@@ -818,8 +823,9 @@ public actor SSFReceiver {
             if !push, !pendingAcks.contains(jti) { pendingAcks.append(jti) }
             return .done
         }
-        // Already refused and kept locally (the refusal not yet sent): never a fresh window.
-        guard pendingErrs[jti] == nil else { return .refused }
+        // Already refused and kept locally (the refusal not yet sent, or a pushed SET sent again): never a fresh
+        // window, nor a second retry entry.
+        guard pendingErrs[jti] == nil, !refusedPushes.contains(jti) else { return .refused }
         let first = removalFirstFailure[jti]?.first ?? now
         let items = events.compactMap { evt in
             evt.subject.map {
@@ -858,7 +864,12 @@ public actor SSFReceiver {
         // A redelivery before the transmitter has the refusal is a replay: never a fresh window.
         if seenJtis[jti] == nil { rememberJti(jti) }
         for item in items { queuePendingRemoval(item) }
-        if !push {
+        if push {
+            if refusedPushes.insert(jti).inserted { refusedPushOrder.append(jti) }
+            while refusedPushOrder.count > max(configuration.maxPendingRemovals, 1) {
+                refusedPushes.remove(refusedPushOrder.removeFirst())
+            }
+        } else {
             pendingErrs[jti] = ["err": "invalid_request", "description": "The receiver could not apply this event; it retries it locally"]
         }
         emitError(OIDCError.ssf("Removing the accounts SET \(jti) names kept failing; it is refused and retried locally at each poll",

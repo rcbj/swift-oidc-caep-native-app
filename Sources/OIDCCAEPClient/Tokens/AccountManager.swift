@@ -460,9 +460,10 @@ public actor AccountManager {
     public func forget(_ key: String) async throws {
         let a = try mustGet(key)
         if a.status == .signedIn { throw OIDCError(kind: .general, "Sign the account out before forgetting it", code: "account_signed_in") }
+        // First, so an index key that cannot be had (or a store that fails the delete) leaves the list as it was.
+        _ = try await tokens.delete(key)
         accounts[key] = nil
         try await persist()
-        _ = try? await tokens.delete(key)
         if activeKeyValue == key {
             activeKeyValue = nil
             try? await listCache.delete(activeStoreKey)
