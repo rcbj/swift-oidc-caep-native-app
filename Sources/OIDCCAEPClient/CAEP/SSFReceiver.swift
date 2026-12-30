@@ -141,6 +141,9 @@ public struct SSFReceiverConfiguration: Sendable {
     public var removalRetriesPerPoll: Int
     /// The most time (seconds) one retry pass of the local list takes. Default 2.
     public var removalRetryTimeBudget: TimeInterval
+    /// How long (seconds) after its first failure an entry stays on the local retry list; then it is dropped,
+    /// with one log line. Default 86,400 (a day).
+    public var pendingRemovalLifetime: TimeInterval
     /// How many SETs whose removal is failing are tracked for the redelivery window. One pushed out of the
     /// tracking is treated as past the window (refused and kept on the local retry list), never given a fresh
     /// window. Default 10,000.
@@ -166,7 +169,8 @@ public struct SSFReceiverConfiguration: Sendable {
                 eventsRequested: [String] = CAEP.all, streamID: String? = nil, description: String = "swift-oidc-caep-native-app receiver",
                 pollInterval: TimeInterval = 5, maxEvents: Int = 25, clockTolerance: TimeInterval = 60, maxSetAge: TimeInterval = 0,
                 maxDeliveryAttempts: Int = 5, removalRedeliveryWindow: TimeInterval = 900, maxPendingRemovals: Int = 10_000,
-                removalRetriesPerPoll: Int = 100, removalRetryTimeBudget: TimeInterval = 2, maxTrackedRemovalFailures: Int = 10_000,
+                removalRetriesPerPoll: Int = 100, removalRetryTimeBudget: TimeInterval = 2,
+                pendingRemovalLifetime: TimeInterval = 86_400, maxTrackedRemovalFailures: Int = 10_000,
                 allowInsecureRequests: Bool = false, trustedPollOrigins: [String] = [],
                 requireTyp: Bool = true, jtiCacheSize: Int = 10_000, httpTimeout: TimeInterval = 10,
                 transport: any HTTPTransport = URLSessionTransport(), onEventReceived: SecurityEventHandler? = logEventReceived,
@@ -186,6 +190,7 @@ public struct SSFReceiverConfiguration: Sendable {
         self.maxPendingRemovals = maxPendingRemovals
         self.removalRetriesPerPoll = removalRetriesPerPoll
         self.removalRetryTimeBudget = removalRetryTimeBudget
+        self.pendingRemovalLifetime = pendingRemovalLifetime
         self.maxTrackedRemovalFailures = maxTrackedRemovalFailures
         self.allowInsecureRequests = allowInsecureRequests
         self.trustedPollOrigins = trustedPollOrigins
@@ -210,6 +215,8 @@ struct PendingRemoval: Sendable {
     let type: String
     let subject: JSONObject
     let iat: Double
+    /// When its removal first failed; past ``SSFReceiverConfiguration/pendingRemovalLifetime`` from it the entry is dropped.
+    let firstFailure: Date
 
     var event: SecurityEvent {
         SecurityEvent(type: type, payload: [:], set: ["jti": .string(jti), "iat": .number(iat), "sub_id": .object(subject)], raw: "")
@@ -716,7 +723,7 @@ public actor SSFReceiver {
         guard pendingErrs[jti] == nil else { return }
         let first = removalFirstFailure[jti]?.first ?? now
         let items = events.compactMap { evt in
-            evt.subject.map { PendingRemoval(jti: jti, type: evt.type, subject: $0, iat: Self.retriedAsOf(evt, first)) }
+            evt.subject.map { PendingRemoval(jti: jti, type: evt.type, subject: $0, iat: Self.retriedAsOf(evt, first), firstFailure: first) }
         }
         // Past the window too when the SET itself is older than it: a SET that lost its tracking (pushed out of it,
         // or a restart) is never given a fresh window.
@@ -776,6 +783,10 @@ public actor SSFReceiver {
             untried -= 1
             tried += 1
             let item = pendingRemovals.removeFirst()
+            if now.timeIntervalSince(item.firstFailure) > configuration.pendingRemovalLifetime {
+                OIDCLog.log(.error, "Dropped SET \(item.jti) from the local retry list of security events: its removal kept failing for \(Int(configuration.pendingRemovalLifetime)) s")
+                continue
+            }
             var ok = true
             for removal in handlers.state.current.removals[item.type] ?? [] {
                 do { try await removal(item.event, item.iat, true) } catch { ok = false }

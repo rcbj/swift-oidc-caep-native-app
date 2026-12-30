@@ -507,8 +507,11 @@ public actor AccountManager {
     /// and its first failed arrival.
     ///
     /// Tokens under a cache key this process lacks are not deleted: the call fails, so the event comes again.
-    /// Their sign-in markers are captured at that first failure; past the redelivery window (`pastWindow`) only
-    /// the captured ones still carrying the same marker are deleted, by compare-and-set.
+    /// The first time the stored account list is read for the event, the sign-in markers of such tokens are
+    /// captured. Past the redelivery window (`pastWindow`) only the captured ones still carrying the same marker
+    /// are deleted, by compare-and-set; one not captured is a newer sign-in and is kept. An account list this
+    /// process cannot read fails the call and captures nothing; the first retry that can read it makes the
+    /// capture, and past the window deletes what it captured.
     func applySecurityEvent(_ event: SecurityEvent, retriedAsOf: Double?, pastWindow: Bool = false) async throws -> [Account] {
         guard Self.endingEvents.contains(event.type), let subject = event.subject else { return [] }
         let reason = event.reasonUser?["en"] ?? Self.defaultReason(event.name)
@@ -516,17 +519,34 @@ public actor AccountManager {
         let asOf = retriedAsOf ?? (event.iat > 0 ? min(event.iat, arrival) : arrival)
         let cutoff = asOf + Self.securityEventGrace
         // The stored list, not only this manager's copy: another manager over the store may have added the account.
-        await adoptStoredAccounts()
+        // One this process cannot read fails the event, so it stays pending until a delivery or retry can read it.
+        if let stored = try await storedAccounts() {
+            for a in stored where accounts[a.key] == nil { accounts[a.key] = a }
+        }
+        // The first readable listing for this event is its capture.
+        let firstListing = capturedMarkers[event.jti] == nil
+        if firstListing { beginCapture(event.jti) }
         var ended: [Account] = []
         var failure: Error?
         // Every account is tried: one that cannot be removed does not keep the others signed in. Each removed one
         // is announced (`ended`) as it goes; the pass then fails once, so the event is tried again.
         for a in accountsEnded(by: event.type, subject) where a.status == .signedIn || a.status == .tokensMissing {
-            let policy: TokenManager.UnreadableRemoval = pastWindow ? .ifGeneration(capturedMarkers[event.jti]?[a.key]) : .refuse
+            let policy: TokenManager.UnreadableRemoval = pastWindow && !firstListing ? .ifGeneration(capturedMarkers[event.jti]?[a.key]) : .refuse
             do {
                 if let after = try await end(a.key, reason: reason, createdAtOrBefore: cutoff, unreadable: policy) { ended.append(after) }
             } catch let e as UnreadableTokens {
-                captureMarker(event.jti, a.key, e.generation)
+                if firstListing, let generation = e.generation { capturedMarkers[event.jti]?[a.key] = generation }
+                if pastWindow, firstListing, let generation = e.generation {
+                    // Past the window, this listing is the capture: that sign-in is deleted now.
+                    do {
+                        if let after = try await end(a.key, reason: reason, createdAtOrBefore: cutoff, unreadable: .ifGeneration(generation)) {
+                            ended.append(after)
+                        }
+                    } catch {
+                        if failure == nil { failure = error }
+                    }
+                    continue
+                }
                 if failure == nil { failure = TokenManager.unreadable(a.key) }
             } catch {
                 if failure == nil { failure = error }
@@ -537,11 +557,10 @@ public actor AccountManager {
         return ended
     }
 
-    /// The first sign-in marker seen for an account's unreadable tokens, per event.
-    private func captureMarker(_ jti: String, _ key: String, _ generation: String?) {
-        guard let generation, capturedMarkers[jti]?[key] == nil else { return }
-        if capturedMarkers[jti] == nil { capturedOrder.append(jti) }
-        capturedMarkers[jti, default: [:]][key] = generation
+    /// Starts an event's capture: the sign-in markers of the unreadable tokens its first readable listing finds.
+    private func beginCapture(_ jti: String) {
+        capturedOrder.append(jti)
+        capturedMarkers[jti] = [:]
         while capturedOrder.count > Self.maxCapturedEvents {
             capturedMarkers[capturedOrder.removeFirst()] = nil
         }
@@ -696,12 +715,6 @@ public actor AccountManager {
         case .none, .expired:
             return nil
         }
-    }
-
-    /// Accounts another manager over the same store has added since this one restored.
-    private func adoptStoredAccounts() async {
-        guard let stored = try? await storedAccounts() else { return }
-        for a in stored where accounts[a.key] == nil { accounts[a.key] = a }
     }
 
     /// Writes the account list; never over a list this process cannot read (another process's cache key).

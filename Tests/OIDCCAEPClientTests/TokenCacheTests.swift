@@ -523,6 +523,64 @@ final class TokenCacheTests: XCTestCase {
         await lagging.close()
     }
 
+    func testAnAccountListThisProcessCannotReadKeepsTheEventPendingUntilARetryCanReadIt() async throws {
+        let op = StubOP()
+        let store = PlainAppStore()
+        let client = try await makeClient(op)
+        func manager(_ provider: StaticCacheKeyProvider) -> AccountManager {
+            AccountManager(client: client, options: AccountManagerOptions(store: store, cache: TokenCacheOptions(keyProvider: provider)))
+        }
+        let first = try await manager(try staticProvider()).restore()
+        let alice = try await first.signIn(using: StubBrowser(op: op)).account
+        await first.close()
+        // A process on k2 rewrites the list and refreshes alice's tokens: both are now under k2.
+        let rotated = try await manager(try staticProvider(current: "k2", kids: ["k1", "k2"])).restore()
+        _ = try await rotated.tokens.refresh(alice.key)
+        await rotated.close()
+        let lagging = manager(try staticProvider())
+        let revoked = event(CAEP.sessionRevoked, Subject.issSub(ISSUER, "user-1"))
+        do {
+            _ = try await lagging.applySecurityEvent(revoked, retriedAsOf: Date().timeIntervalSince1970, pastWindow: true)
+            XCTFail("an unreadable account list was taken for an empty one")
+        } catch let e as OIDCError {
+            XCTAssertEqual(e.code, "cache_entry_unreadable", "the retry stays pending")
+        }
+        // A process on k1 that still knows k2 rewrites the list under k1; alice's tokens stay under k2.
+        let fixer = try await manager(try staticProvider(current: "k1", kids: ["k1", "k2"])).restore()
+        await fixer.close()
+        let ended = try await lagging.applySecurityEvent(revoked, retriedAsOf: Date().timeIntervalSince1970, pastWindow: true)
+        XCTAssertEqual(ended.map(\.key), [alice.key], "the first readable listing is the capture, and past the window it is deleted")
+        let keys = await store.values.count
+        XCTAssertEqual(keys, 1, "only the account list is left")
+        await lagging.close()
+    }
+
+    func testALocalRetryPastItsLifetimeIsDroppedAndLoggedOnce() async throws {
+        let (op, first, _, _, bob) = try await twoManagersWithAliceAndBob()
+        try await first.activate(bob.key)
+        let clock = TestClock()
+        let receiver = SSFReceiver(SSFReceiverConfiguration(transmitterIssuer: ISSUER, authorization: .oidc(first.client) { try await first.getTokenSet() },
+                                                            pollInterval: 3600, removalRedeliveryWindow: 0, pendingRemovalLifetime: 3600,
+                                                            transport: op, onEventReceived: nil, now: { clock.now }))
+        receiver.onRemoval(CAEP.sessionRevoked) { _, _, _ in throw OIDCError(kind: .general, "cannot remove", code: "test_store_down") }
+        let dropped = Locked<[String]>([])
+        let saved = OIDCLog.handler
+        OIDCLog.handler = { _, message in if message.contains("Dropped SET") { dropped.withLock { $0.append(message) } } }
+        defer { OIDCLog.handler = saved }
+        _ = try await op.queueSET(type: CAEP.sessionRevoked, payload: [:], subId: Subject.issSub(ISSUER, "user-1"), jti: "lingering")
+        _ = try await receiver.start(catchUp: true)
+        await receiver.stop()
+        var pending = await receiver.pendingRemovalCount
+        XCTAssertEqual(pending, 1)
+        clock.advance(3601)
+        try await receiver.poll()
+        try await receiver.poll()
+        pending = await receiver.pendingRemovalCount
+        XCTAssertEqual(pending, 0)
+        XCTAssertEqual(dropped.current.count, 1)
+        await first.close()
+    }
+
     func testALateEventEndsOnlySessionsFromBeforeIt() async throws {
         let (_, first, _, alice, _) = try await twoManagersWithAliceAndBob()
         // A first delivery of a SET issued an hour ago: alice signed in after it.
