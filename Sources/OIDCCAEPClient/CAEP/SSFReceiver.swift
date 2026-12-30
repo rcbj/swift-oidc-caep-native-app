@@ -130,7 +130,8 @@ public struct SSFReceiverConfiguration: Sendable {
     /// acknowledged anyway (`onError` gets `handler_failed`).
     public var maxDeliveryAttempts: Int
     /// How long (seconds) a SET is left for the transmitter to send again while this library's own removal of
-    /// the accounts it names (``SSFReceiver/endsAccounts(_:)``) keeps failing, counted from its first failure.
+    /// the accounts it names (``SSFReceiver/endsAccounts(_:)``) keeps failing, counted from its first failure;
+    /// a SET whose `iat` is older than this is past it at once.
     /// Then it is refused (`setErrs`) and its event, subject and `iat` go on a local retry list. Default 900.
     public var removalRedeliveryWindow: TimeInterval
     /// The local retry list's bound; past it the oldest entry is dropped, with a log line. Default 10,000.
@@ -716,7 +717,11 @@ public actor SSFReceiver {
         let items = events.compactMap { evt in
             evt.subject.map { PendingRemoval(jti: jti, type: evt.type, subject: $0, iat: Self.retriedAsOf(evt, first)) }
         }
-        if now.timeIntervalSince(first) < configuration.removalRedeliveryWindow {
+        // Past the window too when the SET itself is older than it: a SET that lost its tracking (pushed out of it,
+        // or a restart) is never given a fresh window.
+        let issued = events.map(\.iat).filter { $0 > 0 }.min()
+        let tooOld = issued.map { now.timeIntervalSince1970 - $0 > configuration.removalRedeliveryWindow } ?? false
+        if !tooOld, now.timeIntervalSince(first) < configuration.removalRedeliveryWindow {
             if removalFirstFailure[jti] == nil { removalFailureOrder.append(jti) }
             removalFirstFailure[jti] = (first, items)
             for evt in events { forgetJti(evt.jti) }

@@ -654,6 +654,30 @@ final class TokenCacheTests: XCTestCase {
         await accounts.close()
     }
 
+    func testASetIssuedMoreThanFifteenMinutesAgoIsPastItsWindowAtItsFirstFailure() async throws {
+        let store = FailingDeletesStore()
+        let (op, accounts, _, bob) = try await aliceAndBobOver(store)
+        try await accounts.activate(bob.key)
+        let clock = TestClock()
+        let receiver = SSFReceiver(SSFReceiverConfiguration(transmitterIssuer: ISSUER, authorization: .oidc(accounts.client) { try await accounts.getTokenSet() },
+                                                            pollInterval: 3600, transport: op, onEventReceived: nil, now: { clock.now }))
+        receiver.endsAccounts(accounts)
+        let errors = Locked<[String]>([])
+        receiver.onError { e, _ in errors.withLock { $0.append(e.code ?? "") } }
+        await store.failDeletes(of: [plainTokenSlot(accountKey(iss: ISSUER, sub: "user-1"))])
+        _ = try await op.queueSET(type: CAEP.sessionRevoked, payload: [:], subId: Subject.issSub(ISSUER, "user-1"), jti: "old")
+        // The receiver first sees it sixteen minutes after it was issued, with no failure tracked for it.
+        clock.advance(16 * 60)
+        _ = try await receiver.start(catchUp: true)
+        await receiver.stop()
+        let pending = await receiver.pendingRemovalCount
+        XCTAssertEqual(pending, 1, "refused and kept locally at its first failure")
+        let refused = await op.setErrs["old"]
+        XCTAssertNotNil(refused)
+        XCTAssertTrue(errors.current.contains("removal_failed"))
+        await accounts.close()
+    }
+
     func testARetryPassHasABudgetARotatingCursorAndLogsOnceWhenItRunsOut() async throws {
         let (op, first, _, _, bob) = try await twoManagersWithAliceAndBob()
         try await first.activate(bob.key)
