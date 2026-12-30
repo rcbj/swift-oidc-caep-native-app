@@ -550,10 +550,10 @@ final class TokenCacheTests: XCTestCase {
     }
 
     func testTheLibrarysRemovalsRunFirstAndAThrowingAppHandlerDoesNotHoldTheSet() async throws {
-        let (op, first, _, alice, _) = try await twoManagersWithAliceAndBob()
-        try await first.activate(alice.key)
-        let access = try await first.getTokenSet().accessToken
-        let receiver = SSFReceiver(SSFReceiverConfiguration(transmitterIssuer: ISSUER, authorization: .bearer { access },
+        let (op, first, _, alice, bob) = try await twoManagersWithAliceAndBob()
+        // The receiver polls with bob's tokens; the event is about alice.
+        try await first.activate(bob.key)
+        let receiver = SSFReceiver(SSFReceiverConfiguration(transmitterIssuer: ISSUER, authorization: .oidc(first.client) { try await first.getTokenSet() },
                                                             pollInterval: 3600, transport: op, onEventReceived: nil))
         let sawTokens = Locked<[Bool]>([])
         receiver.onSessionRevoked { _ in
@@ -578,11 +578,10 @@ final class TokenCacheTests: XCTestCase {
 
     func testAFailingRemovalIsRedeliveredForFifteenMinutesThenRefusedAndRetriedLocally() async throws {
         let store = FailingDeletesStore()
-        let (op, accounts, alice, _) = try await aliceAndBobOver(store)
-        try await accounts.activate(alice.key)
-        let access = try await accounts.getTokenSet().accessToken
+        let (op, accounts, alice, bob) = try await aliceAndBobOver(store)
+        try await accounts.activate(bob.key)
         let clock = TestClock()
-        let receiver = SSFReceiver(SSFReceiverConfiguration(transmitterIssuer: ISSUER, authorization: .bearer { access },
+        let receiver = SSFReceiver(SSFReceiverConfiguration(transmitterIssuer: ISSUER, authorization: .oidc(accounts.client) { try await accounts.getTokenSet() },
                                                             pollInterval: 3600, transport: op, onEventReceived: nil, now: { clock.now }))
         receiver.endsAccounts(accounts)
         let errors = Locked<[String]>([])
