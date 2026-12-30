@@ -127,6 +127,11 @@ public struct SignInResult: Sendable {
 /// ID token at logout, so the OP ends that account's session only.
 ///
 /// Use one `AccountManager` per store.
+/// A security event's removal met tokens under a cache key this process lacks.
+struct UnreadableTokens: Error {
+    let generation: String?
+}
+
 public actor AccountManager {
     public enum Event: Sendable {
         case added(Account)
@@ -438,9 +443,11 @@ public actor AccountManager {
 
     /// `createdAtOrBefore`: end only a session written then or earlier (or at an unknown time); nil when a newer
     /// session was kept.
-    private func end(_ key: String, reason: String?, createdAtOrBefore cutoff: Double?) async throws -> Account? {
+    private func end(_ key: String, reason: String?, createdAtOrBefore cutoff: Double?,
+                     unreadable: TokenManager.UnreadableRemoval = .refuse) async throws -> Account? {
         guard let a = accounts[key], a.status == .signedIn || a.status == .tokensMissing else { return accounts[key] }
-        guard let left = try await leave(key, status: .ended, revoke: false, reason: reason, createdAtOrBefore: cutoff) else { return nil }
+        guard let left = try await leave(key, status: .ended, revoke: false, reason: reason, createdAtOrBefore: cutoff,
+                                         unreadable: unreadable) else { return nil }
         let account = left.0
         // During its onActivate the account is not active yet; activation sees the status when the hook returns.
         if activating != key { await afterLeaving(key) }
@@ -498,7 +505,11 @@ public actor AccountManager {
     /// so a sign-in made after the event is kept however late the event arrives. The event's time is the earlier
     /// of its SET `iat` and its arrival; for a retry (`retriedAsOf`, seconds since 1970) the earlier of its `iat`
     /// and its first failed arrival.
-    func applySecurityEvent(_ event: SecurityEvent, retriedAsOf: Double?) async throws -> [Account] {
+    ///
+    /// Tokens under a cache key this process lacks are not deleted: the call fails, so the event comes again.
+    /// Their sign-in markers are captured at that first failure; past the redelivery window (`pastWindow`) only
+    /// the captured ones still carrying the same marker are deleted, by compare-and-set.
+    func applySecurityEvent(_ event: SecurityEvent, retriedAsOf: Double?, pastWindow: Bool = false) async throws -> [Account] {
         guard Self.endingEvents.contains(event.type), let subject = event.subject else { return [] }
         let reason = event.reasonUser?["en"] ?? Self.defaultReason(event.name)
         let arrival = now.timeIntervalSince1970
@@ -511,15 +522,34 @@ public actor AccountManager {
         // Every account is tried: one that cannot be removed does not keep the others signed in. Each removed one
         // is announced (`ended`) as it goes; the pass then fails once, so the event is tried again.
         for a in accountsEnded(by: event.type, subject) where a.status == .signedIn || a.status == .tokensMissing {
+            let policy: TokenManager.UnreadableRemoval = pastWindow ? .ifGeneration(capturedMarkers[event.jti]?[a.key]) : .refuse
             do {
-                if let after = try await end(a.key, reason: reason, createdAtOrBefore: cutoff) { ended.append(after) }
+                if let after = try await end(a.key, reason: reason, createdAtOrBefore: cutoff, unreadable: policy) { ended.append(after) }
+            } catch let e as UnreadableTokens {
+                captureMarker(event.jti, a.key, e.generation)
+                if failure == nil { failure = TokenManager.unreadable(a.key) }
             } catch {
                 if failure == nil { failure = error }
             }
         }
         if let failure { throw failure }
+        if capturedMarkers.removeValue(forKey: event.jti) != nil { capturedOrder.removeAll { $0 == event.jti } }
         return ended
     }
+
+    /// The first sign-in marker seen for an account's unreadable tokens, per event.
+    private func captureMarker(_ jti: String, _ key: String, _ generation: String?) {
+        guard let generation, capturedMarkers[jti]?[key] == nil else { return }
+        if capturedMarkers[jti] == nil { capturedOrder.append(jti) }
+        capturedMarkers[jti, default: [:]][key] = generation
+        while capturedOrder.count > Self.maxCapturedEvents {
+            capturedMarkers[capturedOrder.removeFirst()] = nil
+        }
+    }
+
+    private static let maxCapturedEvents = 10_000
+    private var capturedMarkers: [String: [String: String]] = [:]
+    private var capturedOrder: [String] = []
 
     /// The accounts an ending event is about. Only a CAEP session-revoked narrows to a session: any other ending
     /// event is about the person, so a session in its subject names whose accounts end. With other members (a
@@ -579,7 +609,8 @@ public actor AccountManager {
     /// `createdAtOrBefore` (a security event): the session is left only if its tokens were written then or earlier,
     /// or at an unknown time, and a failure to remove them throws before the status changes. Nil when it was kept.
     private func leave(_ key: String, status: Account.Status, revoke: Bool, reason: String?,
-                       createdAtOrBefore cutoff: Double? = nil) async throws -> (Account, String?)? {
+                       createdAtOrBefore cutoff: Double? = nil,
+                       unreadable: TokenManager.UnreadableRemoval = .refuse) async throws -> (Account, String?)? {
         let a = try mustGet(key)
         if let cutoff, let created = try? await tokens.sessionCreatedAt(key), created > cutoff { return nil }
         let cached = try? await tokens.get(key)
@@ -589,7 +620,11 @@ public actor AccountManager {
         }
         if let cutoff {
             // A sign-in made after the event, between the check above and now, is kept.
-            guard try await tokens.removeIfCreated(atOrBefore: cutoff, key) else { return nil }
+            switch try await tokens.removeIfCreated(atOrBefore: cutoff, key, unreadable: unreadable) {
+            case .removed: break
+            case .kept: return nil
+            case .unreadable(let generation): throw UnreadableTokens(generation: generation)
+            }
         } else {
             _ = try? await tokens.delete(key, revoke: revoke)
         }

@@ -204,7 +204,7 @@ public actor TokenManager {
             var attempts = 0
             while let current = seen, attempts < 8 {
                 attempts += 1
-                if try await cache.remove(key, expected: current.raw) { break }
+                if try await cache.remove(key, expectedRaw: current.raw) { break }
                 guard let again = try await read(key, touch: false) else { break }
                 if again.tokenSet.refreshToken != sent {
                     scheduleTimer(key, again.tokenSet)
@@ -266,33 +266,52 @@ public actor TokenManager {
         return nil
     }
 
+    /// What a security event's removal does with an entry under a cache key this process does not have.
+    enum UnreadableRemoval: Sendable {
+        /// Leave it, and report it (within the redelivery window: a process holding the key may remove it).
+        case refuse
+        /// Remove it, by compare-and-set, only if it still carries this sign-in marker, captured when the event
+        /// first failed; nil (nothing captured) keeps it. A newer sign-in is kept.
+        case ifGeneration(String?)
+    }
+
+    enum RemovalOutcome: Sendable, Equatable {
+        case removed
+        /// A newer sign-in was kept.
+        case kept
+        /// Under a key this process lacks, and left (``UnreadableRemoval/refuse``), with its sign-in marker.
+        case unreadable(generation: String?)
+    }
+
     /// Removes the tokens for `key` if they were written at or before `cutoff` (seconds since 1970), or at a time
-    /// that is unknown (an entry adopted from an earlier version, or one under another process's cache key): what a
-    /// security event about an earlier session ends, without ending a sign-in made after it. Returns false when
-    /// a newer session was kept. A store failure throws, so the event can be tried again.
-    func removeIfCreated(atOrBefore cutoff: Double, _ key: String) async throws -> Bool {
-        try await locks.withLock(Self.lockName(key)) { () -> Bool in
+    /// that is unknown (an entry adopted from an earlier version): what a security event about an earlier session
+    /// ends, without ending a sign-in made after it. An entry this process cannot decrypt is handled as `unreadable`
+    /// says. A store failure throws, so the event can be tried again.
+    func removeIfCreated(atOrBefore cutoff: Double, _ key: String, unreadable: UnreadableRemoval = .refuse) async throws -> RemovalOutcome {
+        try await locks.withLock(Self.lockName(key)) { () -> RemovalOutcome in
             for _ in 0..<8 {
                 switch try await self.cache.read(key, touch: false) {
                 case .none, .expired:
                     await self.unschedule(key)
-                    return true
-                case .unreadable:
-                    // Its creation time cannot be read here: counted as covered.
-                    try await self.cache.delete(key)
-                    await self.unschedule(key)
-                    self.events.emit(.removed(key: key))
-                    return true
-                case .entry(var entry):
-                    wipe(&entry.payload)
-                    if let created = entry.createdAt, created > cutoff { return false }
-                    if try await self.cache.remove(key, expected: entry.raw) {
+                    return .removed
+                case .unreadable(let generation, let raw):
+                    guard case .ifGeneration(let captured) = unreadable else { return .unreadable(generation: generation) }
+                    guard let captured, captured == generation else { return .kept }
+                    if try await self.cache.remove(key, expectedRaw: raw) {
                         await self.unschedule(key)
                         self.events.emit(.removed(key: key))
-                        return true
+                        return .removed
                     }
-                    // Written by another process since: decide again on what is there now.
+                case .entry(var entry):
+                    wipe(&entry.payload)
+                    if let created = entry.createdAt, created > cutoff { return .kept }
+                    if try await self.cache.remove(key, expectedRaw: entry.raw) {
+                        await self.unschedule(key)
+                        self.events.emit(.removed(key: key))
+                        return .removed
+                    }
                 }
+                // Written by another process since: decide again on what is there now.
             }
             throw OIDCError(kind: .general, "The tokens for \(key) kept changing while a security event was removing them", code: "cache_busy")
         }

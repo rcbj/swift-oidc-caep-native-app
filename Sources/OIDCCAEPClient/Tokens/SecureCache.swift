@@ -15,6 +15,9 @@ struct CacheEntry: Sendable {
     /// Where the absolute lifetime counts from: `createdAt`, or when an entry of unknown age was adopted.
     let lifetimeStart: Double
     let lastUsedAt: Double
+    /// The sign-in marker: chosen at a sign-in's write, kept by every touch and refresh. Readable without the
+    /// cache key, so an entry this process cannot decrypt can still be told from a newer sign-in.
+    let generation: String
 }
 
 enum CacheRead: Sendable {
@@ -22,8 +25,9 @@ enum CacheRead: Sendable {
     /// Past its idle timeout or absolute lifetime; it has been deleted.
     case expired
     /// Written with a key this process does not have (yet, or any longer). Not a session here, and not to be
-    /// deleted or written over: a process holding that key still reads it.
-    case unreadable
+    /// deleted or written over: a process holding that key still reads it. Its sign-in marker and exact bytes,
+    /// for a compare-and-set removal of that sign-in and no later one.
+    case unreadable(generation: String?, raw: Data)
     case entry(CacheEntry)
 }
 
@@ -31,7 +35,7 @@ enum CacheRead: Sendable {
 ///
 /// - the slot is `c1.` + base64url(HMAC-SHA-256(indexKey, namespace LF key)), or SHA-256 without a key provider,
 ///   so a store never holds an account key;
-/// - the value is a record `{ w, createdAt, lastUsedAt, value }` (`adoptedAt` instead of `createdAt` for an
+/// - the value is a record `{ w, g, createdAt, lastUsedAt, value }` (`g` the sign-in marker, also in the envelope) (`adoptedAt` instead of `createdAt` for an
 ///   entry an earlier version wrote, whose age is unknown) (`w` a random write id, so every write's
 ///   bytes differ and a compare-and-set never mistakes a later write for the one it read); with a key provider
 ///   it is sealed in `{ v: 1, kid, nonce, ct }` (AES-256-GCM, a fresh nonce per write, the additional data
@@ -78,10 +82,10 @@ struct SecureCache: Sendable {
         switch try await open(slot, raw) {
         case .entry(let e):
             entry = e
-        case .unknownKey:
+        case .unknownKey(let generation):
             // Written with a key this process does not have (yet, or any longer): a miss, never a deletion, so a
             // rolling rotation in which some processes hold the new key first loses nobody's session.
-            return .unreadable
+            return .unreadable(generation: generation, raw: raw)
         case .malformed:
             // Altered, forged, or plaintext where entries are encrypted: never accepted, and removed.
             _ = try? await store.compareAndSet(slot, expected: raw, nil)
@@ -94,9 +98,11 @@ struct SecureCache: Sendable {
         }
         if touch, t - entry.lastUsedAt >= Self.touchInterval {
             // Cheap reads: one write a minute at most, and none at all when another write got there first.
-            if let next = try? await seal(slot, payload: entry.payload, createdAt: entry.createdAt, adoptedAt: entry.lifetimeStart, lastUsedAt: t),
+            if let next = try? await seal(slot, payload: entry.payload, createdAt: entry.createdAt, adoptedAt: entry.lifetimeStart,
+                                          lastUsedAt: t, generation: entry.generation),
                (try? await store.compareAndSet(slot, expected: raw, next)) == true {
-                return .entry(CacheEntry(payload: entry.payload, raw: next, createdAt: entry.createdAt, lifetimeStart: entry.lifetimeStart, lastUsedAt: t))
+                return .entry(CacheEntry(payload: entry.payload, raw: next, createdAt: entry.createdAt, lifetimeStart: entry.lifetimeStart,
+                                         lastUsedAt: t, generation: entry.generation))
             }
         }
         return .entry(entry)
@@ -111,7 +117,7 @@ struct SecureCache: Sendable {
         defer { wipe(&legacy) }
         if provider == nil {
             let t = now().timeIntervalSince1970
-            _ = try await store.compareAndSet(slot, expected: nil, try await seal(slot, payload: legacy, createdAt: nil, adoptedAt: t, lastUsedAt: t))
+            _ = try await store.compareAndSet(slot, expected: nil, try await seal(slot, payload: legacy, createdAt: nil, adoptedAt: t, lastUsedAt: t, generation: Self.newGeneration()))
         }
         try? await store.delete(key)
     }
@@ -121,7 +127,7 @@ struct SecureCache: Sendable {
     func write(_ key: String, _ payload: Data, createdAt: Double? = nil) async throws -> Data {
         let slot = try await slot(key)
         let t = now().timeIntervalSince1970
-        let sealed = try await seal(slot, payload: payload, createdAt: createdAt ?? t, adoptedAt: nil, lastUsedAt: t)
+        let sealed = try await seal(slot, payload: payload, createdAt: createdAt ?? t, adoptedAt: nil, lastUsedAt: t, generation: Self.newGeneration())
         try await store.set(slot, sealed)
         return sealed
     }
@@ -132,11 +138,12 @@ struct SecureCache: Sendable {
         let slot = try await slot(key)
         return try await store.compareAndSet(slot, expected: expected.raw,
                                              try await seal(slot, payload: payload, createdAt: expected.createdAt,
-                                                            adoptedAt: expected.lifetimeStart, lastUsedAt: expected.lastUsedAt))
+                                                            adoptedAt: expected.lifetimeStart, lastUsedAt: expected.lastUsedAt,
+                                                            generation: expected.generation))
     }
 
     /// Deletes the entry read as `expected`, and nothing written since: false when it was changed or deleted.
-    func remove(_ key: String, expected: Data) async throws -> Bool {
+    func remove(_ key: String, expectedRaw expected: Data) async throws -> Bool {
         try await store.compareAndSet(try await slot(key), expected: expected, nil)
     }
 
@@ -146,10 +153,14 @@ struct SecureCache: Sendable {
 
     // MARK: The record and its envelope
 
+    static func newGeneration() -> String { Base64URL.encode(secureRandom(12)) }
+
     /// `adoptedAt` is written only when `createdAt` is nil.
-    private func seal(_ slot: String, payload: Data, createdAt: Double?, adoptedAt: Double?, lastUsedAt: Double) async throws -> Data {
+    private func seal(_ slot: String, payload: Data, createdAt: Double?, adoptedAt: Double?, lastUsedAt: Double,
+                      generation: String) async throws -> Data {
         var fields: JSONObject = [
             "w": .string(Base64URL.encode(secureRandom(12))),
+            "g": .string(generation),
             "lastUsedAt": .number(lastUsedAt),
             "value": .string(Base64URL.encode(payload)),
         ]
@@ -158,9 +169,9 @@ struct SecureCache: Sendable {
         guard let provider else { return record }
         defer { wipe(&record) }
         let key = try await provider.current()
-        let box = try AES.GCM.seal(record, using: key.key, nonce: AES.GCM.Nonce(), authenticating: Self.aad(namespace, slot, key.kid))
+        let box = try AES.GCM.seal(record, using: key.key, nonce: AES.GCM.Nonce(), authenticating: Self.aad(namespace, slot, key.kid, generation))
         return try JSONValue.object([
-            "v": 1, "kid": .string(key.kid),
+            "v": 1, "kid": .string(key.kid), "g": .string(generation),
             "nonce": .string(Base64URL.encode(Data(box.nonce))),
             "ct": .string(Base64URL.encode(box.ciphertext + box.tag)),
         ]).jsonData()
@@ -168,8 +179,9 @@ struct SecureCache: Sendable {
 
     enum Opened {
         case entry(CacheEntry)
-        /// A well-formed envelope under a kid the provider does not know (or an envelope where no key is configured).
-        case unknownKey
+        /// A well-formed envelope under a kid the provider does not know (or an envelope where no key is configured),
+        /// with the sign-in marker it carries.
+        case unknownKey(String?)
         /// Not an entry this cache wrote, or one whose tag does not verify.
         case malformed
     }
@@ -179,28 +191,32 @@ struct SecureCache: Sendable {
         guard let outer = try? JSONValue.parseObject(raw) else { return .malformed }
         var record: Data
         if let provider {
-            guard outer["v"]?.intValue == 1, let kid = outer.string("kid"),
+            guard outer["v"]?.intValue == 1, let kid = outer.string("kid"), let outerGeneration = outer.string("g"),
                   let nonce = outer.string("nonce").flatMap(Base64URL.decode), nonce.count == 12,
                   let ct = outer.string("ct").flatMap(Base64URL.decode), ct.count >= 16 else { return .malformed }
-            guard let key = try await provider.byId(kid) else { return .unknownKey }
+            guard let key = try await provider.byId(kid) else { return .unknownKey(outerGeneration) }
             guard let box = try? AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: nonce), ciphertext: ct.dropLast(16), tag: ct.suffix(16)),
-                  let opened = try? AES.GCM.open(box, using: key.key, authenticating: Self.aad(namespace, slot, kid)) else { return .malformed }
+                  let opened = try? AES.GCM.open(box, using: key.key, authenticating: Self.aad(namespace, slot, kid, outerGeneration)) else { return .malformed }
             record = opened
+            // The marker outside is bound by the additional data; the one inside must be the same.
+            guard (try? JSONValue.parseObject(opened))?.string("g") == outerGeneration else { return .malformed }
         } else {
             // Unencrypted by configuration; an envelope here was written with a key this cache is not given.
-            if outer["v"] != nil, outer.string("kid") != nil { return .unknownKey }
+            if outer["v"] != nil, outer.string("kid") != nil { return .unknownKey(outer.string("g")) }
             record = raw
         }
         defer { if provider != nil { wipe(&record) } }
         guard let o = try? JSONValue.parseObject(record), let start = o["createdAt"]?.doubleValue ?? o["adoptedAt"]?.doubleValue,
-              let used = o["lastUsedAt"]?.doubleValue, let value = o.string("value").flatMap(Base64URL.decode) else { return .malformed }
-        return .entry(CacheEntry(payload: value, raw: raw, createdAt: o["createdAt"]?.doubleValue, lifetimeStart: start, lastUsedAt: used))
+              let used = o["lastUsedAt"]?.doubleValue, let generation = o.string("g"),
+              let value = o.string("value").flatMap(Base64URL.decode) else { return .malformed }
+        return .entry(CacheEntry(payload: value, raw: raw, createdAt: o["createdAt"]?.doubleValue, lifetimeStart: start,
+                                 lastUsedAt: used, generation: generation))
     }
 
-    /// The label, namespace, slot and kid, each with a four-octet big-endian length.
-    static func aad(_ namespace: String, _ slot: String, _ kid: String) -> Data {
+    /// The label, namespace, slot, kid and sign-in marker, each with a four-octet big-endian length.
+    static func aad(_ namespace: String, _ slot: String, _ kid: String, _ generation: String) -> Data {
         var out = Data()
-        for part in [aadLabel, namespace, slot, kid] {
+        for part in [aadLabel, namespace, slot, kid, generation] {
             let bytes = Data(part.utf8)
             var length = UInt32(bytes.count).bigEndian
             out.append(Data(bytes: &length, count: 4))

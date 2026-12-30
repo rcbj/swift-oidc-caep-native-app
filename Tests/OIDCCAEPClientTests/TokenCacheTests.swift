@@ -474,6 +474,55 @@ final class TokenCacheTests: XCTestCase {
         await second.close()
     }
 
+    /// Alice signed in through a process on k1; another, on k2 as well, refreshed her tokens, so they are now under
+    /// k2. The account manager returned is on k1 alone: it can read the list and not her tokens.
+    private func aliceUnderAKeyTheManagerLacks() async throws -> (AccountManager, TokenManager, Account) {
+        let op = StubOP()
+        let store = PlainAppStore()
+        let client = try await makeClient(op)
+        let old = try staticProvider()
+        let first = try await AccountManager(client: client, options: AccountManagerOptions(store: store, cache: TokenCacheOptions(keyProvider: old))).restore()
+        let alice = try await first.signIn(using: StubBrowser(op: op)).account
+        await first.close()
+        let rotated = TokenManager(client: client, store: store, autoRefresh: false,
+                                   cache: TokenCacheOptions(keyProvider: try staticProvider(current: "k2", kids: ["k1", "k2"])))
+        _ = try await rotated.refresh(alice.key)
+        let lagging = AccountManager(client: client, options: AccountManagerOptions(store: store, cache: TokenCacheOptions(keyProvider: old)))
+        _ = try await lagging.restore()
+        return (lagging, rotated, alice)
+    }
+
+    func testUnreadableTokensAreLeftWithinTheWindowAndPastItOnlyTheSameSignInIsDeleted() async throws {
+        let revoked = event(CAEP.sessionRevoked, Subject.issSub(ISSUER, "user-1"))
+        var (lagging, rotated, alice) = try await aliceUnderAKeyTheManagerLacks()
+        do {
+            _ = try await lagging.applySecurityEvent(revoked, retriedAsOf: nil)
+            XCTFail("tokens this process cannot read were taken as removed")
+        } catch let e as OIDCError {
+            XCTAssertEqual(e.code, "cache_entry_unreadable")
+        }
+        let held = try await rotated.get(alice.key)
+        XCTAssertNotNil(held, "within the window they are left for a process that holds the key")
+        let past = try await lagging.applySecurityEvent(revoked, retriedAsOf: Date().timeIntervalSince1970, pastWindow: true)
+        XCTAssertEqual(past.map(\.key), [alice.key], "past it, the sign-in captured at the first failure is deleted")
+        let gone = try await rotated.get(alice.key)
+        XCTAssertNil(gone)
+        await lagging.close()
+
+        // A newer sign-in between the first failure and the retry is kept.
+        (lagging, rotated, alice) = try await aliceUnderAKeyTheManagerLacks()
+        _ = try? await lagging.applySecurityEvent(revoked, retriedAsOf: nil)
+        let tokens = try await unwrapped(await rotated.get(alice.key))
+        try await rotated.set(alice.key, tokens)
+        let kept = try await lagging.applySecurityEvent(revoked, retriedAsOf: Date().timeIntervalSince1970, pastWindow: true)
+        XCTAssertEqual(kept.count, 0)
+        let still = try await rotated.get(alice.key)
+        XCTAssertNotNil(still, "a sign-in made after the first failure carries another marker")
+        let status = await lagging.get(alice.key)?.status
+        XCTAssertEqual(status, .signedIn)
+        await lagging.close()
+    }
+
     func testALateEventEndsOnlySessionsFromBeforeIt() async throws {
         let (_, first, _, alice, _) = try await twoManagersWithAliceAndBob()
         // A first delivery of a SET issued an hour ago: alice signed in after it.
@@ -573,7 +622,7 @@ final class TokenCacheTests: XCTestCase {
         let created = try await tokens.sessionCreatedAt("legacy")
         XCTAssertNil(created, "unknown, never the time it was read")
         let removed = try await tokens.removeIfCreated(atOrBefore: 0, "legacy")
-        XCTAssertTrue(removed)
+        XCTAssertEqual(removed, .removed)
         let left = try await tokens.get("legacy")
         XCTAssertNil(left)
     }
@@ -722,7 +771,7 @@ final class TokenCacheTests: XCTestCase {
                                                             pollInterval: 3600, removalRedeliveryWindow: 0, removalRetriesPerPoll: 2,
                                                             transport: op, onEventReceived: nil))
         let retried = Locked<[String]>([])
-        receiver.onRemoval(CAEP.sessionRevoked) { evt, retriedAsOf in
+        receiver.onRemoval(CAEP.sessionRevoked) { evt, retriedAsOf, _ in
             if retriedAsOf != nil { retried.withLock { $0.append(evt.subject?.string("sub") ?? "") } }
             throw OIDCError(kind: .general, "cannot remove", code: "test_store_down")
         }

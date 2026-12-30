@@ -198,9 +198,10 @@ public struct SSFReceiverConfiguration: Sendable {
     }
 }
 
-/// One of this library's own removals: the event, and for a retry the time it is retried as of (the earlier of
-/// its `iat` and its first failed arrival, seconds since 1970); nil on a first delivery.
-typealias RemovalHandler = @Sendable (SecurityEvent, Double?) async throws -> Void
+/// One of this library's own removals: the event; for a retry the time it is retried as of (the earlier of its
+/// `iat` and its first failed arrival, seconds since 1970), nil on a first delivery; and whether it is past the
+/// redelivery window (a retry from the local list).
+typealias RemovalHandler = @Sendable (SecurityEvent, Double?, Bool) async throws -> Void
 
 /// A SET whose removal kept failing past ``SSFReceiverConfiguration/removalRedeliveryWindow``: only what
 /// retrying the removal needs. `iat` is the earlier of the SET's `iat` and its first failed arrival.
@@ -777,7 +778,7 @@ public actor SSFReceiver {
             let item = pendingRemovals.removeFirst()
             var ok = true
             for removal in handlers.state.current.removals[item.type] ?? [] {
-                do { try await removal(item.event, item.iat) } catch { ok = false }
+                do { try await removal(item.event, item.iat, true) } catch { ok = false }
             }
             if !ok { queuePendingRemoval(item) }
         }
@@ -897,7 +898,7 @@ public actor SSFReceiver {
         // A redelivery of a SET whose removal failed is a retry.
         let retriedAsOf = removalFirstFailure[evt.jti].map { Self.retriedAsOf(evt, $0.first) }
         for removal in removals {
-            do { try await removal(evt, retriedAsOf) } catch {
+            do { try await removal(evt, retriedAsOf, false) } catch {
                 outcome.removed = false
                 if logRemovalFailures { emitError(.wrap(error), SSFErrorContext(phase: .handler, event: evt, willRetry: true)) }
             }
