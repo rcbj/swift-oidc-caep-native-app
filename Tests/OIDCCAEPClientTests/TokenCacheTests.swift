@@ -626,7 +626,7 @@ final class TokenCacheTests: XCTestCase {
         try await receiver.poll()
         var pending = await receiver.pendingRemovalCount
         XCTAssertEqual(pending, 1, "past the window, on the local list")
-        clock.advance(1060 - 101)
+        clock.advance(1160 - 101)
         try await receiver.poll()
         pending = await receiver.pendingRemovalCount
         XCTAssertEqual(pending, 1, "kept at exactly the window plus the absolute lifetime plus 60 s from the first failure")
