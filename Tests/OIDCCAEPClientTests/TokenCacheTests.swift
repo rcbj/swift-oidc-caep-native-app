@@ -622,6 +622,101 @@ final class TokenCacheTests: XCTestCase {
         await accounts.close()
     }
 
+    func testASetPushedOutOfTheFailureTrackingIsPastItsWindowNotGivenAFreshOne() async throws {
+        let store = FailingDeletesStore()
+        let (op, accounts, _, _) = try await aliceAndBobOver(store)
+        await op.configure {
+            $0.sub = "user-3"
+            $0.sid = "sid-3"
+        }
+        let carol = try await accounts.addAccount(using: StubBrowser(op: op)).account
+        try await accounts.activate(carol.key)
+        let receiver = SSFReceiver(SSFReceiverConfiguration(transmitterIssuer: ISSUER, authorization: .oidc(accounts.client) { try await accounts.getTokenSet() },
+                                                            pollInterval: 3600, maxTrackedRemovalFailures: 1, transport: op, onEventReceived: nil))
+        receiver.endsAccounts(accounts)
+        let errors = Locked<[String]>([])
+        receiver.onError { e, _ in errors.withLock { $0.append(e.code ?? "") } }
+        await store.failDeletes(of: [plainTokenSlot(accountKey(iss: ISSUER, sub: "user-1")), plainTokenSlot(accountKey(iss: ISSUER, sub: "user-2"))])
+        _ = try await op.queueSET(type: CAEP.sessionRevoked, payload: [:], subId: Subject.issSub(ISSUER, "user-1"), jti: "a-first")
+        _ = try await op.queueSET(type: CAEP.sessionRevoked, payload: [:], subId: Subject.issSub(ISSUER, "user-2"), jti: "b-second")
+        _ = try await receiver.start(catchUp: true)
+        await receiver.stop()
+        // With room to track one failure, the second pushed the first out: it is refused and kept locally at once,
+        // well inside fifteen minutes.
+        let pending = await receiver.pendingRemovalCount
+        XCTAssertEqual(pending, 1)
+        try await receiver.poll()
+        try await receiver.poll()
+        let refused = await op.setErrs
+        XCTAssertNotNil(refused["a-first"])
+        XCTAssertNil(refused["b-second"], "the one still tracked is inside its window")
+        XCTAssertEqual(errors.current.filter { $0 == "removal_failed" }.count, 1, "and the first is never tracked afresh")
+        await accounts.close()
+    }
+
+    func testARetryPassHasABudgetARotatingCursorAndLogsOnceWhenItRunsOut() async throws {
+        let (op, first, _, _, bob) = try await twoManagersWithAliceAndBob()
+        try await first.activate(bob.key)
+        let receiver = SSFReceiver(SSFReceiverConfiguration(transmitterIssuer: ISSUER, authorization: .oidc(first.client) { try await first.getTokenSet() },
+                                                            pollInterval: 3600, removalRedeliveryWindow: 0, removalRetriesPerPoll: 2,
+                                                            transport: op, onEventReceived: nil))
+        let retried = Locked<[String]>([])
+        receiver.onRemoval(CAEP.sessionRevoked) { evt, retriedAsOf in
+            if retriedAsOf != nil { retried.withLock { $0.append(evt.subject?.string("sub") ?? "") } }
+            throw OIDCError(kind: .general, "cannot remove", code: "test_store_down")
+        }
+        let warnings = Locked<[String]>([])
+        let saved = OIDCLog.handler
+        OIDCLog.handler = { level, message in if level == .warning, message.contains("retry list") { warnings.withLock { $0.append(message) } } }
+        defer { OIDCLog.handler = saved }
+        for (jti, sub) in [("a", "u1"), ("b", "u2"), ("c", "u3")] {
+            _ = try await op.queueSET(type: CAEP.sessionRevoked, payload: [:], subId: Subject.issSub(ISSUER, sub), jti: jti)
+        }
+        _ = try await receiver.start(catchUp: true)
+        await receiver.stop()
+        try await receiver.poll()
+        try await receiver.poll()
+        let pending = await receiver.pendingRemovalCount
+        XCTAssertEqual(pending, 3)
+        let order = retried.current
+        XCTAssertGreaterThanOrEqual(order.count, 6)
+        XCTAssertEqual(order.count % 2, 0, "two a pass")
+        for (i, sub) in order.enumerated() { XCTAssertEqual(sub, ["u1", "u2", "u3"][i % 3], "each pass starts where the last stopped") }
+        XCTAssertEqual(warnings.current.count, 1, "running out of budget is logged once")
+    }
+
+    func testASignOutNeverFailsOnAKeyProblemAndDeletesTheSlotWithoutDecrypting() async throws {
+        let op = StubOP()
+        let (client, ts) = try await signedIn(op)
+        let store = PlainAppStore()
+        let writer = TokenManager(client: client, store: store, autoRefresh: false, cache: TokenCacheOptions(keyProvider: try staticProvider()))
+        try await writer.set("k", ts)
+        let index = try staticProvider().indexKey()
+        let broken = CallbackCacheKeyProvider(current: { try staticProvider().current() },
+                                              byId: { _ in throw OIDCError(kind: .general, "key service down", code: "cache_key_unavailable") },
+                                              indexKey: { index })
+        let tokens = TokenManager(client: client, store: store, autoRefresh: false, cache: TokenCacheOptions(keyProvider: broken))
+        _ = try await tokens.delete("k")
+        let left = await store.values
+        XCTAssertTrue(left.isEmpty, "the slot is gone although nothing could be decrypted")
+
+        // And an AccountManager's sign-out of an account whose tokens are under a key it lacks.
+        let shared = PlainAppStore()
+        let old = try staticProvider()
+        let firstManager = try await AccountManager(client: client, options: AccountManagerOptions(store: shared, cache: TokenCacheOptions(keyProvider: old))).restore()
+        let alice = try await firstManager.signIn(using: StubBrowser(op: op)).account
+        await firstManager.close()
+        let rotated = TokenManager(client: client, store: shared, autoRefresh: false,
+                                   cache: TokenCacheOptions(keyProvider: try staticProvider(current: "k2", kids: ["k1", "k2"])))
+        _ = try await rotated.refresh(alice.key)
+        let lagging = try await AccountManager(client: client, options: AccountManagerOptions(store: shared, cache: TokenCacheOptions(keyProvider: old))).restore()
+        _ = try await lagging.signOut(alice.key, revoke: false, endSession: false)
+        let gone = try await rotated.get(alice.key)
+        XCTAssertNil(gone)
+        let status = await lagging.get(alice.key)?.status
+        XCTAssertEqual(status, .signedOut)
+    }
+
     func testAReceiverEndsAccountsOnlyOnceWired() async throws {
         for wired in [false, true] {
             let (op, first, _, alice, bob) = try await twoManagersWithAliceAndBob()

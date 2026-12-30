@@ -135,9 +135,15 @@ public struct SSFReceiverConfiguration: Sendable {
     public var removalRedeliveryWindow: TimeInterval
     /// The local retry list's bound; past it the oldest entry is dropped, with a log line. Default 10,000.
     public var maxPendingRemovals: Int
-    /// How many entries of the local retry list are tried at each poll, oldest first; one that fails again goes
-    /// to the back. Default 25.
+    /// The most entries of the local retry list tried at each poll or received SET, from a rotating cursor (an
+    /// entry tried and failed goes to the back). Default 100.
     public var removalRetriesPerPoll: Int
+    /// The most time (seconds) one retry pass of the local list takes. Default 2.
+    public var removalRetryTimeBudget: TimeInterval
+    /// How many SETs whose removal is failing are tracked for the redelivery window. One pushed out of the
+    /// tracking is treated as past the window (refused and kept on the local retry list), never given a fresh
+    /// window. Default 10,000.
+    public var maxTrackedRemovalFailures: Int
     /// Allow non-TLS SSF URLs other than loopback.
     public var allowInsecureRequests: Bool
     /// Origins besides the transmitter's issuer and configuration_endpoint that the stream's poll
@@ -159,7 +165,8 @@ public struct SSFReceiverConfiguration: Sendable {
                 eventsRequested: [String] = CAEP.all, streamID: String? = nil, description: String = "swift-oidc-caep-native-app receiver",
                 pollInterval: TimeInterval = 5, maxEvents: Int = 25, clockTolerance: TimeInterval = 60, maxSetAge: TimeInterval = 0,
                 maxDeliveryAttempts: Int = 5, removalRedeliveryWindow: TimeInterval = 900, maxPendingRemovals: Int = 10_000,
-                removalRetriesPerPoll: Int = 25, allowInsecureRequests: Bool = false, trustedPollOrigins: [String] = [],
+                removalRetriesPerPoll: Int = 100, removalRetryTimeBudget: TimeInterval = 2, maxTrackedRemovalFailures: Int = 10_000,
+                allowInsecureRequests: Bool = false, trustedPollOrigins: [String] = [],
                 requireTyp: Bool = true, jtiCacheSize: Int = 10_000, httpTimeout: TimeInterval = 10,
                 transport: any HTTPTransport = URLSessionTransport(), onEventReceived: SecurityEventHandler? = logEventReceived,
                 now: @escaping @Sendable () -> Date = { Date() }) {
@@ -177,6 +184,8 @@ public struct SSFReceiverConfiguration: Sendable {
         self.removalRedeliveryWindow = removalRedeliveryWindow
         self.maxPendingRemovals = maxPendingRemovals
         self.removalRetriesPerPoll = removalRetriesPerPoll
+        self.removalRetryTimeBudget = removalRetryTimeBudget
+        self.maxTrackedRemovalFailures = maxTrackedRemovalFailures
         self.allowInsecureRequests = allowInsecureRequests
         self.trustedPollOrigins = trustedPollOrigins
         self.requireTyp = requireTyp
@@ -256,9 +265,13 @@ public actor SSFReceiver {
     private var pendingAcks: [String] = []
     private var pendingErrs: [String: JSONValue] = [:]
     private var attempts: [String: Int] = [:]
-    /// When each SET's removal first failed (the redelivery window counts from it).
-    private var removalFirstFailure: [String: Date] = [:]
+    /// When each SET's removal first failed (the redelivery window counts from it), and what retrying it needs.
+    private var removalFirstFailure: [String: (first: Date, items: [PendingRemoval])] = [:]
+    /// Oldest first, for evicting from `removalFirstFailure`.
+    private var removalFailureOrder: [String] = []
     private var pendingRemovals: [PendingRemoval] = []
+    /// The retry budget ran out with entries left; logged once until a pass gets through the list again.
+    private var retryBudgetLogged = false
     /// Handlers are running (a poll is dispatching SETs).
     private var dispatchDepth = 0
     /// stop() was called from inside a handler: the poll finishing now sends the last acknowledgements.
@@ -524,6 +537,7 @@ public actor SSFReceiver {
     public func receiveSet(_ token: String) async throws -> [SecurityEvent] {
         let events = try await validateSet(token)
         _ = await dispatchAll(events, logRemovalFailures: true)
+        await retryPendingRemovals()
         return events
     }
 
@@ -692,26 +706,38 @@ public actor SSFReceiver {
     private func receivedWithRemovals(_ jti: String, _ events: [SecurityEvent], _ outcome: DispatchOutcome) {
         attempts[jti] = nil
         guard !outcome.removed else {
-            removalFirstFailure[jti] = nil
+            if removalFirstFailure.removeValue(forKey: jti) != nil { removalFailureOrder.removeAll { $0 == jti } }
             if !pendingAcks.contains(jti) { pendingAcks.append(jti) }
             return
         }
-        let first = removalFirstFailure[jti] ?? now
+        // Already refused and kept locally (the refusal not yet sent): never a fresh window.
+        guard pendingErrs[jti] == nil else { return }
+        let first = removalFirstFailure[jti]?.first ?? now
+        let items = events.compactMap { evt in
+            evt.subject.map { PendingRemoval(jti: jti, type: evt.type, subject: $0, iat: Self.retriedAsOf(evt, first)) }
+        }
         if now.timeIntervalSince(first) < configuration.removalRedeliveryWindow {
-            removalFirstFailure[jti] = first
-            if removalFirstFailure.count > configuration.jtiCacheSize, let k = removalFirstFailure.keys.first(where: { $0 != jti }) {
-                removalFirstFailure[k] = nil
-            }
+            if removalFirstFailure[jti] == nil { removalFailureOrder.append(jti) }
+            removalFirstFailure[jti] = (first, items)
             for evt in events { forgetJti(evt.jti) }
+            // One pushed out of the tracking is past its window, never given a fresh one.
+            while removalFailureOrder.count > max(configuration.maxTrackedRemovalFailures, 1) {
+                let evicted = removalFailureOrder.removeFirst()
+                if let tracked = removalFirstFailure.removeValue(forKey: evicted) { refuse(evicted, tracked.items) }
+            }
             return
         }
-        removalFirstFailure[jti] = nil
-        for evt in events {
-            guard let subject = evt.subject else { continue }
-            queuePendingRemoval(PendingRemoval(jti: jti, type: evt.type, subject: subject, iat: Self.retriedAsOf(evt, first)))
-        }
+        if removalFirstFailure.removeValue(forKey: jti) != nil { removalFailureOrder.removeAll { $0 == jti } }
+        refuse(jti, items)
+    }
+
+    /// Refuses a SET whose removal is past its window and keeps its removals on the local retry list (logged once).
+    private func refuse(_ jti: String, _ items: [PendingRemoval]) {
+        // A redelivery before the transmitter has the refusal is a replay: never a fresh window.
+        if seenJtis[jti] == nil { rememberJti(jti) }
+        for item in items { queuePendingRemoval(item) }
         pendingErrs[jti] = ["err": "invalid_request", "description": "The receiver could not apply this event; it retries it locally"]
-        emitError(OIDCError.ssf("Removing the accounts SET \(jti) names kept failing for \(Int(configuration.removalRedeliveryWindow)) s; it is refused and retried locally at each poll",
+        emitError(OIDCError.ssf("Removing the accounts SET \(jti) names kept failing; it is refused and retried locally at each poll",
                                 code: "removal_failed"),
                   SSFErrorContext(phase: .handler, jti: jti))
     }
@@ -730,18 +756,33 @@ public actor SSFReceiver {
         }
     }
 
-    /// Tries the oldest ``SSFReceiverConfiguration/removalRetriesPerPoll`` entries of the local retry list once
-    /// each; one that fails again goes to the back, without another log line.
+    /// Tries entries of the local retry list from the front, at most ``SSFReceiverConfiguration/removalRetriesPerPoll``
+    /// of them and for at most ``SSFReceiverConfiguration/removalRetryTimeBudget``; one that fails again goes to
+    /// the back (a rotating cursor), without another log line. Running out of budget with entries left untried
+    /// is logged once, until a pass reaches every entry again.
     private func retryPendingRemovals() async {
-        var budget = min(configuration.removalRetriesPerPoll, pendingRemovals.count)
-        while budget > 0, !pendingRemovals.isEmpty {
-            budget -= 1
+        guard !pendingRemovals.isEmpty else { return }
+        let started = ProcessInfo.processInfo.systemUptime
+        var untried = pendingRemovals.count
+        var tried = 0
+        while untried > 0, !pendingRemovals.isEmpty, tried < configuration.removalRetriesPerPoll,
+              ProcessInfo.processInfo.systemUptime - started < configuration.removalRetryTimeBudget {
+            untried -= 1
+            tried += 1
             let item = pendingRemovals.removeFirst()
             var ok = true
             for removal in handlers.state.current.removals[item.type] ?? [] {
                 do { try await removal(item.event, item.iat) } catch { ok = false }
             }
             if !ok { queuePendingRemoval(item) }
+        }
+        if untried > 0, !pendingRemovals.isEmpty {
+            if !retryBudgetLogged {
+                retryBudgetLogged = true
+                OIDCLog.log(.warning, "The local retry list of security events has \(pendingRemovals.count) entries; this pass tried \(tried) within its budget and the rest wait for later passes")
+            }
+        } else {
+            retryBudgetLogged = false
         }
     }
 
@@ -849,7 +890,7 @@ public actor SSFReceiver {
         let removals = handlers.state.current.removals[evt.type] ?? []
         outcome.hasRemovals = !removals.isEmpty
         // A redelivery of a SET whose removal failed is a retry.
-        let retriedAsOf = removalFirstFailure[evt.jti].map { Self.retriedAsOf(evt, $0) }
+        let retriedAsOf = removalFirstFailure[evt.jti].map { Self.retriedAsOf(evt, $0.first) }
         for removal in removals {
             do { try await removal(evt, retriedAsOf) } catch {
                 outcome.removed = false
