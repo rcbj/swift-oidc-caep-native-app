@@ -400,7 +400,8 @@ public actor AccountManager {
     @discardableResult
     public func signOut(_ key: String? = nil, revoke: Bool = true, endSession: Bool = true, postLogoutRedirectURI: URL? = nil) async throws -> EndSessionRequest? {
         guard let key = key ?? activeKeyValue else { throw OIDCError(kind: .general, "No account to sign out", code: "no_account") }
-        let (account, idToken) = try await leave(key, status: .signedOut, revoke: revoke, reason: nil)
+        guard let left = try await leave(key, status: .signedOut, revoke: revoke, reason: nil) else { return nil }
+        let (account, idToken) = left
         await afterLeaving(key)
         events.emit(.signedOut(account))
         events.emit(.change)
@@ -415,7 +416,8 @@ public actor AccountManager {
     public func signOutAll(revoke: Bool = true, endSession: Bool = true, postLogoutRedirectURI: URL? = nil) async throws -> EndSessionRequest? {
         let previous = active
         for a in list() where a.status == .signedIn || a.status == .tokensMissing {
-            let (account, _) = try await leave(a.key, status: .signedOut, revoke: revoke, reason: nil)
+            guard let left = try await leave(a.key, status: .signedOut, revoke: revoke, reason: nil) else { continue }
+            let account = left.0
             events.emit(.signedOut(account))
         }
         if activeKeyValue != nil { await deactivate() }
@@ -431,8 +433,15 @@ public actor AccountManager {
     /// account becomes active. Does nothing for an account that is not signed in.
     @discardableResult
     public func end(_ key: String, reason: String? = nil) async throws -> Account? {
+        try await end(key, reason: reason, createdAtOrBefore: nil)
+    }
+
+    /// `createdAtOrBefore`: end only a session written then or earlier (or at an unknown time); nil when a newer
+    /// session was kept.
+    private func end(_ key: String, reason: String?, createdAtOrBefore cutoff: Double?) async throws -> Account? {
         guard let a = accounts[key], a.status == .signedIn || a.status == .tokensMissing else { return accounts[key] }
-        let (account, _) = try await leave(key, status: .ended, revoke: false, reason: reason)
+        guard let left = try await leave(key, status: .ended, revoke: false, reason: reason, createdAtOrBefore: cutoff) else { return nil }
+        let account = left.0
         // During its onActivate the account is not active yet; activation sees the status when the hook returns.
         if activating != key { await afterLeaving(key) }
         events.emit(.ended(account, reason: reason))
@@ -472,16 +481,41 @@ public actor AccountManager {
     /// brings tokens with the new claims. Any other event changes nothing.
     ///
     /// Nothing calls this unless the app wires a receiver to it: ``SSFReceiver/endsAccounts(_:)``.
+    ///
+    /// Each account the event names is tried; when one cannot be removed, the others still are (each announced
+    /// with an `ended` event as it goes), and the call then throws the first failure, so the event can be tried
+    /// again.
     @discardableResult
     public func applySecurityEvent(_ event: SecurityEvent) async throws -> [Account] {
+        try await applySecurityEvent(event, retriedAsOf: nil)
+    }
+
+    /// Clock difference allowed between the transmitter's `iat` and this device's session times.
+    public static let securityEventGrace: TimeInterval = 60
+
+    /// `retriedAsOf` (a retry, seconds since 1970: the earlier of the SET's `iat` and when it first failed): only
+    /// sessions written at or before it plus ``securityEventGrace``, or at an unknown time, are ended, so a sign-in
+    /// made after the event is kept however late the retry runs.
+    func applySecurityEvent(_ event: SecurityEvent, retriedAsOf: Double?) async throws -> [Account] {
         guard Self.endingEvents.contains(event.type), let subject = event.subject else { return [] }
         let reason = event.reasonUser?["en"] ?? Self.defaultReason(event.name)
+        // A first delivery ends every session it names (removed by compare-and-set, a failure thrown); a retry only
+        // those from before it.
+        let cutoff = retriedAsOf.map { $0 + Self.securityEventGrace } ?? .infinity
         // The stored list, not only this manager's copy: another manager over the store may have added the account.
         await adoptStoredAccounts()
         var ended: [Account] = []
+        var failure: Error?
+        // Every account is tried: one that cannot be removed does not keep the others signed in. Each removed one
+        // is announced (`ended`) as it goes; the pass then fails once, so the event is tried again.
         for a in accountsForSubject(subject) where a.status == .signedIn || a.status == .tokensMissing {
-            if let after = try await end(a.key, reason: reason) { ended.append(after) }
+            do {
+                if let after = try await end(a.key, reason: reason, createdAtOrBefore: cutoff) { ended.append(after) }
+            } catch {
+                if failure == nil { failure = error }
+            }
         }
+        if let failure { throw failure }
         return ended
     }
 
@@ -524,14 +558,23 @@ public actor AccountManager {
     }
 
     /// Runs onLeave, drops the tokens and records the new status.
-    private func leave(_ key: String, status: Account.Status, revoke: Bool, reason: String?) async throws -> (Account, String?) {
+    /// `createdAtOrBefore` (a security event): the session is left only if its tokens were written then or earlier,
+    /// or at an unknown time, and a failure to remove them throws before the status changes. Nil when it was kept.
+    private func leave(_ key: String, status: Account.Status, revoke: Bool, reason: String?,
+                       createdAtOrBefore cutoff: Double? = nil) async throws -> (Account, String?)? {
         let a = try mustGet(key)
+        if let cutoff, let created = try? await tokens.sessionCreatedAt(key), created > cutoff { return nil }
         let cached = try? await tokens.get(key)
         if cached != nil, let onLeave = options.onLeave {
             let tokens = self.tokens
             await onLeave(a, AccountAccess { force in try await tokens.getTokenSet(key, forceRefresh: force) })
         }
-        _ = try? await tokens.delete(key, revoke: revoke)
+        if let cutoff {
+            // A sign-in made after the event, between the check above and now, is kept.
+            guard try await tokens.removeIfCreated(atOrBefore: cutoff, key) else { return nil }
+        } else {
+            _ = try? await tokens.delete(key, revoke: revoke)
+        }
         setStatus(key, status)
         if let reason { accounts[key]?.endedReason = reason }
         try await persist()

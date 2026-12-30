@@ -14,6 +14,37 @@ actor PlainAppStore: TokenStore {
     func delete(_ key: String) { values[key] = nil }
 }
 
+/// An application's store whose deletions of the slots named in `failing` (or of every slot) fail.
+actor FailingDeletesStore: TokenStore {
+    var values: [String: Data] = [:]
+    var failing: Set<String> = []
+    var failAll = false
+    func failDeletes(of slots: Set<String>, all: Bool = false) {
+        failing = slots
+        failAll = all
+    }
+    func get(_ key: String) -> Data? { values[key] }
+    func set(_ key: String, _ value: Data) { values[key] = value }
+    func delete(_ key: String) throws {
+        try refuse(key)
+        values[key] = nil
+    }
+    func compareAndSet(_ key: String, expected: Data?, _ next: Data?) throws -> Bool {
+        if next == nil { try refuse(key) }
+        guard values[key] == expected else { return false }
+        values[key] = next
+        return true
+    }
+    private func refuse(_ key: String) throws {
+        if failAll || failing.contains(key) { throw OIDCError(kind: .general, "store unavailable", code: "test_store_down") }
+    }
+}
+
+/// The slot an ``AccountManager`` over an application store without a cache key keeps `key`'s tokens in.
+func plainTokenSlot(_ key: String) -> String {
+    "c1." + Base64URL.encode(Data(SHA256.hash(data: Data("tokens\n\(key)".utf8))))
+}
+
 /// A clock a test moves.
 final class TestClock: @unchecked Sendable {
     private let t = Locked(Date())
@@ -117,7 +148,8 @@ final class TokenCacheTests: XCTestCase {
         XCTAssertTrue(keys[0].hasPrefix("c1."))
         let record = try JSONValue.parseObject(try unwrapped(await store.get(keys[0])))
         XCTAssertNil(record["v"], "no envelope without a key")
-        XCTAssertNotNil(record["createdAt"])
+        XCTAssertNil(record["createdAt"], "its creation time is unknown, and not stamped with the time it was read")
+        XCTAssertNotNil(record["adoptedAt"], "the absolute lifetime counts from the adoption")
         XCTAssertEqual(lines.current.filter { $0.contains("TokenCacheOptions.keyProvider") }.count, 1)
     }
 
@@ -440,6 +472,155 @@ final class TokenCacheTests: XCTestCase {
         _ = try? await refreshed
         let left = try await first.tokens.get(alice.key)
         XCTAssertNil(left, "the refresh did not write the revoked session back")
+    }
+
+    private func aliceAndBobOver(_ store: FailingDeletesStore) async throws -> (StubOP, AccountManager, Account, Account) {
+        let op = StubOP()
+        let client = try await makeClient(op)
+        let accounts = try await AccountManager(client: client, options: AccountManagerOptions(store: store)).restore()
+        let alice = try await accounts.signIn(using: StubBrowser(op: op)).account
+        await op.configure {
+            $0.sub = "user-2"
+            $0.sid = "sid-2"
+        }
+        let bob = try await accounts.addAccount(using: StubBrowser(op: op)).account
+        return (op, accounts, alice, bob)
+    }
+
+    func testWhenOneAccountCannotBeRemovedTheOthersStillAreAndThePassFailsOnce() async throws {
+        let store = FailingDeletesStore()
+        let (_, accounts, alice, bob) = try await aliceAndBobOver(store)
+        let aliceSlot = plainTokenSlot(alice.key)
+        let held = await store.values[aliceSlot]
+        XCTAssertNotNil(held, "the test names alice's slot")
+        // Alice comes first in the list, and her removal fails.
+        await store.failDeletes(of: [aliceSlot])
+        let ended = Locked<[String]>([])
+        let sub = accounts.events.subscribe { if case .ended(let a, _) = $0 { ended.withLock { $0.append(a.key) } } }
+        defer { sub.cancel() }
+        // Both accounts carry the same verified address, so one event names both.
+        do {
+            _ = try await accounts.applySecurityEvent(event(RISC.accountDisabled, Subject.email("alice@example.test")))
+            XCTFail("a removal that failed was not reported")
+        } catch let e as OIDCError {
+            XCTAssertEqual(e.code, "test_store_down")
+        }
+        XCTAssertEqual(ended.current, [bob.key], "bob was removed and announced although alice's removal failed first")
+        let bobTokens = try await accounts.tokens.get(bob.key)
+        XCTAssertNil(bobTokens)
+        let aliceStatus = await accounts.get(alice.key)?.status
+        XCTAssertEqual(aliceStatus, .signedIn, "alice is not marked ended while her tokens are still there")
+        // The retry removes what is left.
+        await store.failDeletes(of: [])
+        let retried = try await accounts.applySecurityEvent(event(RISC.accountDisabled, Subject.email("alice@example.test")))
+        XCTAssertEqual(retried.map(\.key), [alice.key])
+        await accounts.close()
+    }
+
+    func testARetryEndsOnlySessionsFromBeforeTheEventAndThoseOfUnknownAge() async throws {
+        let (_, first, _, alice, _) = try await twoManagersWithAliceAndBob()
+        let now = Date().timeIntervalSince1970
+        let kept = try await first.applySecurityEvent(event(CAEP.sessionRevoked, Subject.issSub(ISSUER, "user-1")), retriedAsOf: now - 3600)
+        XCTAssertEqual(kept.count, 0, "a session signed in after the event (plus the grace) is kept")
+        let still = try await first.tokens.get(alice.key)
+        XCTAssertNotNil(still)
+        let ended = try await first.applySecurityEvent(event(CAEP.sessionRevoked, Subject.issSub(ISSUER, "user-1")), retriedAsOf: now - 30)
+        XCTAssertEqual(ended.map(\.key), [alice.key], "within the 60 s grace")
+        await first.close()
+
+        // An entry adopted from an earlier version has no creation time: it is covered by any retry.
+        let op = StubOP()
+        let (client, ts) = try await signedIn(op)
+        let store = PlainAppStore()
+        await store.set("legacy", try JSONValue.object(ts.json).jsonData())
+        let tokens = TokenManager(client: client, store: store, autoRefresh: false)
+        let created = try await tokens.sessionCreatedAt("legacy")
+        XCTAssertNil(created, "unknown, never the time it was read")
+        let removed = try await tokens.removeIfCreated(atOrBefore: 0, "legacy")
+        XCTAssertTrue(removed)
+        let left = try await tokens.get("legacy")
+        XCTAssertNil(left)
+    }
+
+    func testARetryIsAsOfTheEarlierOfTheSetsIatAndItsFirstFailure() {
+        let evt = event(CAEP.sessionRevoked, Subject.issSub(ISSUER, "user-1"))
+        XCTAssertEqual(SSFReceiver.retriedAsOf(evt, Date(timeIntervalSince1970: 500)), 1, "iat 1 is earlier")
+        let late = SecurityEvent(type: CAEP.sessionRevoked, payload: [:], set: ["jti": "j", "iat": 900], raw: "")
+        XCTAssertEqual(SSFReceiver.retriedAsOf(late, Date(timeIntervalSince1970: 500)), 500, "an iat after the first arrival is not trusted")
+    }
+
+    func testTheLibrarysRemovalsRunFirstAndAThrowingAppHandlerDoesNotHoldTheSet() async throws {
+        let (op, first, _, alice, _) = try await twoManagersWithAliceAndBob()
+        try await first.activate(alice.key)
+        let access = try await first.getTokenSet().accessToken
+        let receiver = SSFReceiver(SSFReceiverConfiguration(transmitterIssuer: ISSUER, authorization: .bearer { access },
+                                                            pollInterval: 3600, transport: op, onEventReceived: nil))
+        let sawTokens = Locked<[Bool]>([])
+        receiver.onSessionRevoked { _ in
+            let held = try await first.tokens.get(alice.key)
+            sawTokens.withLock { $0.append(held != nil) }
+            throw OIDCError(kind: .general, "the app's handler failed", code: "app_failed")
+        }
+        receiver.endsAccounts(first)
+        let errors = Locked<[String]>([])
+        receiver.onError { e, _ in errors.withLock { $0.append(e.code ?? "") } }
+        let jti = try await op.queueSET(type: CAEP.sessionRevoked, payload: [:], subId: Subject.issSub(ISSUER, "user-1"))
+        _ = try await receiver.start(catchUp: true)
+        await receiver.stop()
+        XCTAssertEqual(sawTokens.current, [false], "the removal ran before the app's handler")
+        XCTAssertEqual(errors.current, ["app_failed"], "the app's failure is logged")
+        let acks = await op.acks
+        XCTAssertTrue(acks.contains(jti), "and the SET acknowledged")
+        let status = await first.get(alice.key)?.status
+        XCTAssertEqual(status, .ended)
+        await first.close()
+    }
+
+    func testAFailingRemovalIsRedeliveredForFifteenMinutesThenRefusedAndRetriedLocally() async throws {
+        let store = FailingDeletesStore()
+        let (op, accounts, alice, _) = try await aliceAndBobOver(store)
+        try await accounts.activate(alice.key)
+        let access = try await accounts.getTokenSet().accessToken
+        let clock = TestClock()
+        let receiver = SSFReceiver(SSFReceiverConfiguration(transmitterIssuer: ISSUER, authorization: .bearer { access },
+                                                            pollInterval: 3600, transport: op, onEventReceived: nil, now: { clock.now }))
+        receiver.endsAccounts(accounts)
+        let errors = Locked<[String]>([])
+        receiver.onError { e, _ in errors.withLock { $0.append(e.code ?? "") } }
+        await store.failDeletes(of: [], all: true)
+        let jti = try await op.queueSET(type: CAEP.sessionRevoked, payload: [:], subId: Subject.issSub(ISSUER, "user-1"))
+        // The first delivery, then polls by hand.
+        _ = try await receiver.start(catchUp: true)
+        await receiver.stop()
+        clock.advance(600)
+        try await receiver.poll()
+        try await receiver.poll()
+        var queued = await op.queuedCount
+        XCTAssertEqual(queued, 1, "within the window the SET is left for the transmitter")
+        XCTAssertEqual(errors.current, ["test_store_down"], "the failure is logged once")
+        var pending = await receiver.pendingRemovalCount
+        XCTAssertEqual(pending, 0)
+
+        clock.advance(301)
+        try await receiver.poll()
+        pending = await receiver.pendingRemovalCount
+        XCTAssertEqual(pending, 1, "past fifteen minutes it is kept locally")
+        try await receiver.poll()
+        queued = await op.queuedCount
+        XCTAssertEqual(queued, 0, "and refused at the transmitter")
+        let refused = await op.setErrs[jti]
+        XCTAssertNotNil(refused)
+        XCTAssertEqual(errors.current, ["test_store_down", "removal_failed"], "logged once more, and not at each local retry")
+
+        await store.failDeletes(of: [])
+        try await receiver.poll()
+        pending = await receiver.pendingRemovalCount
+        XCTAssertEqual(pending, 0, "a later poll's retry removes it")
+        let left = try await accounts.tokens.get(alice.key)
+        XCTAssertNil(left)
+        let status = await accounts.get(alice.key)?.status
+        XCTAssertEqual(status, .ended)
+        await accounts.close()
     }
 
     func testAReceiverEndsAccountsOnlyOnceWired() async throws {

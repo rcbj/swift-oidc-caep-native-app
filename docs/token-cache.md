@@ -88,6 +88,14 @@ It is off until the app wires its receiver:
 receiver.endsAccounts(accounts)   // beside any handlers of the app's own
 ```
 
+Once wired:
+
+- **The library's removals run first.** The app's handlers for the same event run after them. If one of the app's handlers throws, the error goes to `onError` and the SET is still acknowledged.
+- **One failure does not keep the others signed in.** When an event names several accounts and one cannot be removed, the others are still removed, each announced with an `ended` event. The pass then fails once.
+- **A failed removal is retried.** The SET is left unacknowledged, so the transmitter sends it again, for `removalRedeliveryWindow` (default 15 minutes) from its first failure. That first failure is logged once.
+- **Then it is refused and kept locally.** After the window the SET is refused through `setErrs`, and its event type, subject and time go on a local retry list. The time kept is the earlier of the SET's `iat` and its first failed arrival. The list holds at most `maxPendingRemovals` entries (default 10,000); past that the oldest is dropped, with a log line. Each poll retries up to `removalRetriesPerPoll` entries (default 25), oldest first, and one that fails again goes to the back. Moving to the list is logged once; the retries are not.
+- **A retry ends only what the event was about.** A redelivery after a failure, or a local retry, ends only sessions written at or before that time plus 60 seconds (`AccountManager.securityEventGrace`), so a sign-in made after the event is kept. A session whose creation time is unknown counts as covered. An entry adopted from an earlier version has an unknown creation time: it is never stamped with the time it was read.
+
 ## DPoP
 
 The default is unchanged: DPoP is used when `OIDCClientOptions.dpop` is set. `OIDCAppConfiguration` sets it unless the plist's `DPoP` is false. `dpopMode: .auto` turns DPoP on when the provider advertises `dpop_signing_alg_values_supported`. `.always` turns it on regardless. DPoP is not turned on by default because a resource server that does not accept DPoP refuses a DPoP-bound access token. With DPoP, a public client's refresh tokens are bound to the key. The key is held in the Secure Enclave where `preferredDPoPKeyStore()` can create one there.

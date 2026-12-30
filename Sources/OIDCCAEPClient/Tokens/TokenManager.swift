@@ -221,7 +221,7 @@ public actor TokenManager {
         // Write back only over the entry this refresh read. It may have been deleted (signed out, revoked) or
         // replaced while the request was in flight; then the new tokens are revoked rather than left valid at the OP.
         while true {
-            if try await cache.replace(key, expected: entry.raw, data, createdAt: entry.createdAt, lastUsedAt: entry.lastUsedAt) { break }
+            if try await cache.replace(key, expected: entry, data) { break }
             guard let again = try await read(key, touch: false) else {
                 await client.revokeQuietly(accessToken: next.accessToken, refreshToken: next.refreshToken)
                 throw OIDCError(kind: .general, "Tokens for \(key) were removed during refresh", code: "no_tokens")
@@ -254,6 +254,48 @@ public actor TokenManager {
         }
         if revoke, let held { await client.revokeQuietly(accessToken: held.accessToken, refreshToken: held.refreshToken) }
         return held
+    }
+
+    /// When the tokens for `key` were written (a sign-in); nil when there are none or the time is unknown.
+    /// Not a use: the idle timeout is left alone.
+    func sessionCreatedAt(_ key: String) async throws -> Double? {
+        if case .entry(var entry) = try await cache.read(key, touch: false) {
+            wipe(&entry.payload)
+            return entry.createdAt
+        }
+        return nil
+    }
+
+    /// Removes the tokens for `key` if they were written at or before `cutoff` (seconds since 1970), or at a time
+    /// that is unknown (an entry adopted from an earlier version, or one under another process's cache key): what a
+    /// security event about an earlier session ends, without ending a sign-in made after it. Returns false when
+    /// a newer session was kept. A store failure throws, so the event can be tried again.
+    func removeIfCreated(atOrBefore cutoff: Double, _ key: String) async throws -> Bool {
+        try await locks.withLock(Self.lockName(key)) { () -> Bool in
+            for _ in 0..<8 {
+                switch try await self.cache.read(key, touch: false) {
+                case .none, .expired:
+                    await self.unschedule(key)
+                    return true
+                case .unreadable:
+                    // Its creation time cannot be read here: counted as covered.
+                    try await self.cache.delete(key)
+                    await self.unschedule(key)
+                    self.events.emit(.removed(key: key))
+                    return true
+                case .entry(var entry):
+                    wipe(&entry.payload)
+                    if let created = entry.createdAt, created > cutoff { return false }
+                    if try await self.cache.remove(key, expected: entry.raw) {
+                        await self.unschedule(key)
+                        self.events.emit(.removed(key: key))
+                        return true
+                    }
+                    // Written by another process since: decide again on what is there now.
+                }
+            }
+            throw OIDCError(kind: .general, "The tokens for \(key) kept changing while a security event was removing them", code: "cache_busy")
+        }
     }
 
     /// Cancels every refresh timer (call on shutdown).

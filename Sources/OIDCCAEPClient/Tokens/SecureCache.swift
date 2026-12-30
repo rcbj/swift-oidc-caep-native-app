@@ -9,7 +9,11 @@ import Foundation
 struct CacheEntry: Sendable {
     var payload: Data
     let raw: Data
-    let createdAt: Double
+    /// When the session was written (a sign-in). Nil when unknown: an entry adopted from an earlier version,
+    /// which recorded none. Never stamped with the time it was read.
+    let createdAt: Double?
+    /// Where the absolute lifetime counts from: `createdAt`, or when an entry of unknown age was adopted.
+    let lifetimeStart: Double
     let lastUsedAt: Double
 }
 
@@ -27,7 +31,8 @@ enum CacheRead: Sendable {
 ///
 /// - the slot is `c1.` + base64url(HMAC-SHA-256(indexKey, namespace LF key)), or SHA-256 without a key provider,
 ///   so a store never holds an account key;
-/// - the value is a record `{ w, createdAt, lastUsedAt, value }` (`w` a random write id, so every write's
+/// - the value is a record `{ w, createdAt, lastUsedAt, value }` (`adoptedAt` instead of `createdAt` for an
+///   entry an earlier version wrote, whose age is unknown) (`w` a random write id, so every write's
 ///   bytes differ and a compare-and-set never mistakes a later write for the one it read); with a key provider
 ///   it is sealed in `{ v: 1, kid, nonce, ct }` (AES-256-GCM, a fresh nonce per write, the additional data
 ///   binding it to its namespace, slot and kid);
@@ -83,15 +88,15 @@ struct SecureCache: Sendable {
             return .none
         }
         let t = now().timeIntervalSince1970
-        if (absoluteLifetime > 0 && t - entry.createdAt >= absoluteLifetime) || (idleTimeout > 0 && t - entry.lastUsedAt >= idleTimeout) {
+        if (absoluteLifetime > 0 && t - entry.lifetimeStart >= absoluteLifetime) || (idleTimeout > 0 && t - entry.lastUsedAt >= idleTimeout) {
             _ = try? await store.compareAndSet(slot, expected: raw, nil)
             return .expired
         }
         if touch, t - entry.lastUsedAt >= Self.touchInterval {
             // Cheap reads: one write a minute at most, and none at all when another write got there first.
-            if let next = try? await seal(slot, payload: entry.payload, createdAt: entry.createdAt, lastUsedAt: t),
+            if let next = try? await seal(slot, payload: entry.payload, createdAt: entry.createdAt, adoptedAt: entry.lifetimeStart, lastUsedAt: t),
                (try? await store.compareAndSet(slot, expected: raw, next)) == true {
-                return .entry(CacheEntry(payload: entry.payload, raw: next, createdAt: entry.createdAt, lastUsedAt: t))
+                return .entry(CacheEntry(payload: entry.payload, raw: next, createdAt: entry.createdAt, lifetimeStart: entry.lifetimeStart, lastUsedAt: t))
             }
         }
         return .entry(entry)
@@ -99,13 +104,14 @@ struct SecureCache: Sendable {
 
     /// An entry written by an earlier version under the key itself. Without a key provider it is moved to its
     /// slot, so an upgrade keeps everyone signed in; with one it is deleted, since a plaintext entry is never
-    /// accepted where entries are meant to be encrypted.
+    /// accepted where entries are meant to be encrypted. Its creation time is unknown and stays unknown (an
+    /// ending security event covers it); the absolute lifetime counts from the adoption.
     private func adoptLegacy(_ key: String, slot: String) async throws {
         guard var legacy = try? await store.get(key) else { return }
         defer { wipe(&legacy) }
         if provider == nil {
             let t = now().timeIntervalSince1970
-            _ = try await store.compareAndSet(slot, expected: nil, try await seal(slot, payload: legacy, createdAt: t, lastUsedAt: t))
+            _ = try await store.compareAndSet(slot, expected: nil, try await seal(slot, payload: legacy, createdAt: nil, adoptedAt: t, lastUsedAt: t))
         }
         try? await store.delete(key)
     }
@@ -115,17 +121,18 @@ struct SecureCache: Sendable {
     func write(_ key: String, _ payload: Data, createdAt: Double? = nil) async throws -> Data {
         let slot = try await slot(key)
         let t = now().timeIntervalSince1970
-        let sealed = try await seal(slot, payload: payload, createdAt: createdAt ?? t, lastUsedAt: t)
+        let sealed = try await seal(slot, payload: payload, createdAt: createdAt ?? t, adoptedAt: nil, lastUsedAt: t)
         try await store.set(slot, sealed)
         return sealed
     }
 
     /// Replaces the entry read as `expected` (its `raw`), and nothing else: false when it was changed or deleted since.
     /// The entry keeps the `createdAt` and `lastUsedAt` given: a refresh is not a use.
-    func replace(_ key: String, expected: Data, _ payload: Data, createdAt: Double, lastUsedAt: Double) async throws -> Bool {
+    func replace(_ key: String, expected: CacheEntry, _ payload: Data) async throws -> Bool {
         let slot = try await slot(key)
-        return try await store.compareAndSet(slot, expected: expected,
-                                             try await seal(slot, payload: payload, createdAt: createdAt, lastUsedAt: lastUsedAt))
+        return try await store.compareAndSet(slot, expected: expected.raw,
+                                             try await seal(slot, payload: payload, createdAt: expected.createdAt,
+                                                            adoptedAt: expected.lifetimeStart, lastUsedAt: expected.lastUsedAt))
     }
 
     /// Deletes the entry read as `expected`, and nothing written since: false when it was changed or deleted.
@@ -139,12 +146,15 @@ struct SecureCache: Sendable {
 
     // MARK: The record and its envelope
 
-    private func seal(_ slot: String, payload: Data, createdAt: Double, lastUsedAt: Double) async throws -> Data {
-        var record = try JSONValue.object([
+    /// `adoptedAt` is written only when `createdAt` is nil.
+    private func seal(_ slot: String, payload: Data, createdAt: Double?, adoptedAt: Double?, lastUsedAt: Double) async throws -> Data {
+        var fields: JSONObject = [
             "w": .string(Base64URL.encode(secureRandom(12))),
-            "createdAt": .number(createdAt), "lastUsedAt": .number(lastUsedAt),
+            "lastUsedAt": .number(lastUsedAt),
             "value": .string(Base64URL.encode(payload)),
-        ]).jsonData()
+        ]
+        if let createdAt { fields["createdAt"] = .number(createdAt) } else { fields["adoptedAt"] = .number(adoptedAt ?? lastUsedAt) }
+        var record = try JSONValue.object(fields).jsonData()
         guard let provider else { return record }
         defer { wipe(&record) }
         let key = try await provider.current()
@@ -182,9 +192,9 @@ struct SecureCache: Sendable {
             record = raw
         }
         defer { if provider != nil { wipe(&record) } }
-        guard let o = try? JSONValue.parseObject(record), let created = o["createdAt"]?.doubleValue,
+        guard let o = try? JSONValue.parseObject(record), let start = o["createdAt"]?.doubleValue ?? o["adoptedAt"]?.doubleValue,
               let used = o["lastUsedAt"]?.doubleValue, let value = o.string("value").flatMap(Base64URL.decode) else { return .malformed }
-        return .entry(CacheEntry(payload: value, raw: raw, createdAt: created, lastUsedAt: used))
+        return .entry(CacheEntry(payload: value, raw: raw, createdAt: o["createdAt"]?.doubleValue, lifetimeStart: start, lastUsedAt: used))
     }
 
     /// The label, namespace, slot and kid, each with a four-octet big-endian length.
