@@ -550,8 +550,8 @@ final class TokenCacheTests: XCTestCase {
         await fixer.close()
         let ended = try await lagging.applySecurityEvent(revoked, retriedAsOf: Date().timeIntervalSince1970, pastWindow: true)
         XCTAssertEqual(ended.map(\.key), [alice.key], "the first readable listing is the capture, and past the window it is deleted")
-        let keys = await store.values.count
-        XCTAssertEqual(keys, 1, "only the account list is left")
+        let gone = try await fixer.tokens.get(alice.key)
+        XCTAssertNil(gone, "the tokens under k2 are gone")
         await lagging.close()
     }
 
