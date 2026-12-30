@@ -7,16 +7,37 @@ import Foundation
 ///
 /// ``MemoryTokenStore`` keeps nothing past the process. ``KeychainTokenStore`` (Apple platforms) keeps the
 /// values in the Keychain, so a relaunch keeps every signed-in account.
+///
+/// ``TokenManager`` and ``AccountManager`` never name a slot by an account key and, with a cache key, never write
+/// a token in the clear: see ``TokenCacheOptions`` and `Documentation/token-cache.md`.
 public protocol TokenStore: Sendable {
     func get(_ key: String) async throws -> Data?
     func set(_ key: String, _ value: Data) async throws
     func delete(_ key: String) async throws
     /// Whether values outlive the process. A persistent store without DPoP logs a warning.
     var isPersistent: Bool { get }
+    /// Writes `next` (deletes the entry when nil) only if the entry is exactly `expected` now (absent when nil),
+    /// and says whether it did. The default reads, compares and writes: it is atomic only if the store is used
+    /// by one task at a time. Implement it atomically in a store several processes share (a transaction, a
+    /// conditional write).
+    func compareAndSet(_ key: String, expected: Data?, _ next: Data?) async throws -> Bool
+    /// The cache key the store comes with, used when ``TokenCacheOptions/keyProvider`` is nil. Default nil.
+    var defaultCacheKeyProvider: (any CacheKeyProvider)? { get }
+    /// The store encrypts what it holds itself (the Keychain), so no warning is logged when it has no cache key.
+    /// Default false.
+    var protectsEntriesAtRest: Bool { get }
 }
 
 extension TokenStore {
     public var isPersistent: Bool { true }
+    public var defaultCacheKeyProvider: (any CacheKeyProvider)? { nil }
+    public var protectsEntriesAtRest: Bool { false }
+
+    public func compareAndSet(_ key: String, expected: Data?, _ next: Data?) async throws -> Bool {
+        guard try await get(key) == expected else { return false }
+        if let next { try await set(key, next) } else { try await delete(key) }
+        return true
+    }
 
     func getJSON(_ key: String) async throws -> JSONObject? {
         guard let data = try await get(key) else { return nil }
@@ -46,14 +67,27 @@ public func defaultKeychainService(_ purpose: String) -> String {
 
 /// Tokens in memory only: nothing persists, so a relaunch means signing in again (or resuming silently
 /// with `prompt=none` while the provider's session lasts).
+///
+/// Every entry ``TokenManager`` and ``AccountManager`` write here is encrypted (AES-256-GCM) with a random key the
+/// store generates when it is created and holds in memory only (``defaultCacheKeyProvider``), so a memory dump
+/// shows no token in the clear unless it also finds that key. ``compareAndSet(_:expected:_:)`` is atomic.
 public actor MemoryTokenStore: TokenStore {
     private var values: [String: Data] = [:]
+    private nonisolated let cacheKey = MemoryCacheKeyProvider()
     public init() {}
     public func get(_ key: String) -> Data? { values[key] }
     public func set(_ key: String, _ value: Data) { values[key] = value }
-    public func delete(_ key: String) { values[key] = nil }
+    public func delete(_ key: String) {
+        if var old = values.removeValue(forKey: key) { wipe(&old) }
+    }
+    public func compareAndSet(_ key: String, expected: Data?, _ next: Data?) -> Bool {
+        guard values[key] == expected else { return false }
+        if let next { values[key] = next } else { delete(key) }
+        return true
+    }
     public var keys: [String] { Array(values.keys) }
     public nonisolated var isPersistent: Bool { false }
+    public nonisolated var defaultCacheKeyProvider: (any CacheKeyProvider)? { cacheKey }
 }
 
 /// One authorization request in progress: what the callback needs to check the response and redeem the code.

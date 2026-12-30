@@ -55,7 +55,7 @@ These follow RFC 9700 (the OAuth 2.0 Security Best Current Practice), RFC 8252 (
 | **Audience-restricted tokens** | RFC 8707 resource indicators (`resource`) on the authorization, token and refresh requests. |
 | **Refresh tokens** | Rotation is handled. Concurrent refreshes of one key are merged into one request, so rotation stays safe. With DPoP, refresh tokens are sender-constrained, as RFC 9700 §2.2.2 recommends for public clients. A refreshed ID token must keep the original `iss`, `sub`, `aud` and `azp` (OIDC Core §12.2). A deletion waits for a refresh in flight, so revoked tokens are never written back. |
 | **Logout** | RP-Initiated Logout with its own single-use, expiring `state`, checked on return (`completeEndSession`, or `endSession(using:request:)` in the browser). `TokenManager.delete(_:revoke: true)` and `AccountManager.signOut` revoke the tokens (RFC 7009); `createEndSessionRequest` alone does not. |
-| **Token storage** | Tokens are cached in the platform's secure storage when it has one, otherwise in memory: `defaultTokenStore()` is `KeychainTokenStore` on Apple platforms (the login keychain by default; with `useDataProtectionKeychain`, the data protection keychain and `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`), and `MemoryTokenStore` elsewhere. A token set's `claims` come only from a validated ID token; a stored record without them is never filled in by decoding the ID token. `AccountManager` logs a warning when tokens go to persistent storage without DPoP. |
+| **Token storage** | Tokens are cached in the platform's secure storage when it has one, otherwise in memory: `defaultTokenStore()` is `KeychainTokenStore` on Apple platforms (the login keychain by default; with `useDataProtectionKeychain`, the data protection keychain and `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`), and `MemoryTokenStore` elsewhere. A token set's `claims` come only from a validated ID token; a stored record without them is never filled in by decoding the ID token. `AccountManager` logs a warning when tokens go to persistent storage without DPoP. Entries are named by a keyed hash, checked for an idle timeout (24 h) and an absolute lifetime (30 d) at every read, and, in `MemoryTokenStore` or with a `TokenCacheOptions.keyProvider`, encrypted with AES-256-GCM: [Token cache security](../docs/token-cache.md). |
 | **UserInfo** | The response `sub` must equal the ID token's: `expectedSub`, or by default the token set's ID token `sub` (OIDC Core §5.3.2). A signed UserInfo response is verified with an asymmetric algorithm (`userinfoSignedResponseAlg` pins one; see [Signature algorithms](../docs/algorithms.md#signature-algorithms)). |
 
 **Not included:**
@@ -291,6 +291,7 @@ These are the `OIDCClientOptions`:
 | `par` | `.auto` |
 | `dpop` | `nil` (off); `DPoPOptions(keyStore:alg:key:)`, whose `keyStore` defaults to `MemoryKeyStore()` |
 | `requireDPoP` | `nil`: true when `dpop` is set |
+| `dpopMode` | `.asConfigured` (`dpop` decides, as before); `.auto` (on when the provider advertises `dpop_signing_alg_values_supported`), `.always` |
 | `userinfoSignedResponseAlg` | `nil`: any algorithm under [Signature algorithms](../docs/algorithms.md#signature-algorithms) |
 | `transactionStore` | `MemoryTransactionStore()` |
 | `transactionTTL` | 600 s |
@@ -306,7 +307,7 @@ These are the `OIDCClientOptions`:
 
 **`SystemWebAuthenticator(prefersEphemeralWebBrowserSession: false, anchor: nil)`**, a `WebAuthenticator`: `authenticate(url:callback:)`. `anchor` returns the window to present over; the default is the key window.
 
-**`TokenManager(client:store:refreshSkew:autoRefresh:minRefreshDelay:retryDelay:)`**:
+**`TokenManager(client:store:refreshSkew:autoRefresh:minRefreshDelay:retryDelay:cache:)`**:
 
 | Option | Default |
 |---|---|
@@ -315,6 +316,7 @@ These are the `OIDCClientOptions`:
 | `autoRefresh` | `true` |
 | `minRefreshDelay` | 1 s |
 | `retryDelay` | 5 s |
+| `cache` | `TokenCacheOptions()`: the store's own key (`MemoryTokenStore`'s random in-memory key; none for `KeychainTokenStore`), `idleTimeout` 86400 s, `absoluteLifetime` 30 days ([Token cache security](../docs/token-cache.md)) |
 
 - `set(_:_:schedule:)`, `get(_:)`, `getTokenSet(_:forceRefresh:)`, `getAccessToken(_:forceRefresh:)`, `refresh(_:)`, `schedule(_:)`, `unschedule(_:)`, `delete(_:revoke:)`, `close()`
 - `events`: `.refreshed(key:tokenSet:)`, `.refreshError(key:error:)`, `.expired(key:)`, `.removed(key:)`
@@ -336,6 +338,9 @@ These are the `OIDCClientOptions`:
 | `rememberSignedOutDays` | 30 |
 | `loginHint` | `preferred_username`, else `email` |
 | `onActivate`, `onDeactivate`, `onLeave` | `nil` |
+| `cache` | `TokenCacheOptions()`, as for `TokenManager`; the account list does not expire |
+
+- Shared Signals: `applySecurityEvent(_:)` ends the accounts an event in `AccountManager.endingEvents` is about; `SSFReceiver.endsAccounts(_:)` wires a receiver to it (off until called).
 
 **`Account`**: `key`, `status`, `endedReason`, `addedAt`, `lastUsedAt`, `changedAt`, `claims` (profile claims only, no tokens), `iss`, `sub`, `sid`, `name`, `email`, `preferredUsername`, `identity`.
 
@@ -385,8 +390,12 @@ These are the `OIDCClientOptions`:
 | `MemoryKeyStore()` | DPoP key | A new key every launch. |
 | `preferredDPoPKeyStore(service:)` | DPoP key | The Secure Enclave when it can create a key, else the Keychain. |
 | `MemoryTransactionStore()` | sign-ins in progress | The default. |
+| `MemoryCacheKeyProvider()` | cache key | Random keys in memory; `MemoryTokenStore`'s own. |
+| `StaticCacheKeyProvider(currentKid:keys:indexKey:)` | cache key | 32-octet keys from the app; rotation by `kid`. |
+| `CallbackCacheKeyProvider(current:byId:indexKey:)` | cache key | The app's callbacks, e.g. a KMS. |
+| `KeychainCacheKeyProvider(service:account:accessGroup:useDataProtectionKeychain:secureEnclave:)` | cache key | Opt-in, Apple platforms: a key in the Keychain, wrapped by the Secure Enclave where it can; needs a signed app. |
 
-Your own stores implement `TokenStore`, `DPoPKeyStore` or `TransactionStore`; your own networking implements `HTTPTransport`.
+Your own stores implement `TokenStore` (with `compareAndSet(_:expected:_:)` atomic if processes share it), `CacheKeyProvider`, `DPoPKeyStore` or `TransactionStore`; your own networking implements `HTTPTransport`.
 
 **Errors:** `OIDCError` with `kind` (`.general`, `.oauth`, `.validation`, `.setValidation`, `.ssf`), `code`, `message`, `status`, `response`, `oauthError`, `oauthErrorDescription`, `errorURI`, `context`, `account`, `retryable`, `isUserCancellation`. The [guide](native-app-guide.md#11-errors) lists the codes.
 

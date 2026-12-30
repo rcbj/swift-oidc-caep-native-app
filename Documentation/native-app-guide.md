@@ -398,7 +398,7 @@ Each account has its own stream at the transmitter: iya-sts gives a stream creat
 - **`onDeactivate`** runs when it stops being active. Stop polling; its stream keeps queueing.
 - **`onLeave`** runs when it is signed out or ended, while its tokens still work. Delete its stream.
 
-The receiver's handlers call `accounts.end(_:reason:)` to end the account an event is about. That runs `onLeave` and `onDeactivate` **while the handler is still running**. Calling `SSFReceiver.stop()` there is safe: from inside a handler it returns at once, and the poll running the handler sends the last acknowledgements when it finishes.
+`receiver.endsAccounts(accounts)` ends the accounts that CAEP session-revoked, credential-change and token-claims-change, and RISC sessions-revoked, account-disabled, account-purged, credential-compromise and identifier-changed events are about, beside your own handlers ([Token cache security](../docs/token-cache.md#shared-signals)). It is off until you call it. Otherwise, the receiver's handlers call `accounts.end(_:reason:)` to end the account an event is about. That runs `onLeave` and `onDeactivate` **while the handler is still running**. Calling `SSFReceiver.stop()` there is safe: from inside a handler it returns at once, and the poll running the handler sends the last acknowledgements when it finishes.
 
 ```swift
 import OIDCCAEPClient

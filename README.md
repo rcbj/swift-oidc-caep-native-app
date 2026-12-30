@@ -45,6 +45,8 @@ let tokens = try await accounts.getTokenSet()                      // refreshed 
 
 Every JWS algorithm iya-sts signs is verified except HS*; see [Signature algorithms](docs/algorithms.md#signature-algorithms).
 
+Cached tokens are named by a keyed hash, expire after 24 hours idle or 30 days, and in memory are encrypted with a random per-process key; every option and default is in [Token cache security](docs/token-cache.md).
+
 See [Building a native macOS app](Documentation/native-app-guide.md) for the walkthrough and the [API reference](Documentation/reference.md) for every option.
 
 ## Run the demo

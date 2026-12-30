@@ -20,7 +20,7 @@ This page lists every difference, for the library and for the demo app.
 | **Sign-in window** | `SystemWebAuthenticator`: `ASWebAuthenticationSession`, a sheet over the app using the default browser's session | `LoopbackWebAuthenticator`: the default browser, opened with `xdg-open`, in its own window or tab |
 | **Redirect URI** | Private-use scheme: `net.rcbj.caepdemo:/callback` (RFC 8252 §7.1) | Loopback: `http://127.0.0.1:53682/callback` (RFC 8252 §7.3) |
 | **Post-logout redirect URI** | `net.rcbj.caepdemo:/logged-out` | `http://127.0.0.1:53682/logged-out` |
-| **Token cache** | Keychain (`KeychainTokenStore`): encrypted at rest, kept across launches | Memory (`MemoryTokenStore`): cleared when the app quits |
+| **Token cache** | Keychain (`KeychainTokenStore`): encrypted at rest, kept across launches; `KeychainCacheKeyProvider` (opt-in, signed apps) encrypts the entries too | Memory (`MemoryTokenStore`): cleared when the app quits, entries encrypted with a random in-memory key |
 | **DPoP key** | Secure Enclave (`SecureEnclaveKeyStore`, non-extractable) when the Mac has one, else Keychain (`KeychainKeyStore`) | Memory (`MemoryKeyStore`): a new key every launch |
 | **After a restart** | Every account is still signed in | Accounts must sign in again |
 | **HTTP** | `URLSession` | `URLSession`. With `TrustedCertificates` or `InsecureSkipTLSVerification` set, the system's `curl` |

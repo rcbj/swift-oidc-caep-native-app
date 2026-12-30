@@ -15,6 +15,18 @@ public enum PARMode: String, Sendable, Codable {
     case never
 }
 
+/// Whether a client uses DPoP (``OIDCClientOptions/dpopMode``).
+public enum DPoPMode: Sendable, Equatable {
+    /// As ``OIDCClientOptions/dpop`` says: on when it is set, off when nil. The default, unchanged: a DPoP-bound
+    /// access token is refused by a resource server that does not accept DPoP, so it is never turned on unasked.
+    case asConfigured
+    /// On when the provider advertises `dpop_signing_alg_values_supported`, with ``OIDCClientOptions/dpop`` (or,
+    /// when nil, ``DPoPOptions/init(keyStore:alg:key:)``'s defaults: a key in memory). Off otherwise.
+    case auto
+    /// On, with ``OIDCClientOptions/dpop`` or the defaults when nil.
+    case always
+}
+
 /// DPoP (RFC 9449) settings.
 public struct DPoPOptions: Sendable {
     /// Where the key is kept. Default: memory (a new key every launch).
@@ -103,8 +115,10 @@ public struct OIDCClientOptions: Sendable {
     /// The ID token `alg` this client accepts (one only). Default RS256.
     public var idTokenSignedResponseAlg: String
     public var par: PARMode
-    /// DPoP (RFC 9449). Off when nil.
+    /// DPoP (RFC 9449). Off when nil, unless ``dpopMode`` says otherwise.
     public var dpop: DPoPOptions?
+    /// Default ``DPoPMode/asConfigured``: ``dpop`` alone decides.
+    public var dpopMode: DPoPMode
     /// With DPoP on, refuse a token response whose `token_type` is Bearer. Default: true when `dpop` is set.
     /// A refresh of DPoP-bound tokens never accepts Bearer, whatever this says.
     public var requireDPoP: Bool?
@@ -136,7 +150,7 @@ public struct OIDCClientOptions: Sendable {
 
     public init(clientID: String, redirectURI: URL? = nil, postLogoutRedirectURI: URL? = nil, scope: String? = nil,
                 resource: [String] = [], idTokenSignedResponseAlg: String = "RS256", par: PARMode = .auto,
-                dpop: DPoPOptions? = nil, requireDPoP: Bool? = nil, userinfoSignedResponseAlg: String? = nil,
+                dpop: DPoPOptions? = nil, requireDPoP: Bool? = nil, dpopMode: DPoPMode = .asConfigured, userinfoSignedResponseAlg: String? = nil,
                 encryption: JWEDecryptionOptions? = nil, transactionStore: any TransactionStore = MemoryTransactionStore(), transactionTTL: TimeInterval = 600,
                 maxIDTokenAge: TimeInterval = 600, enforceACR: Bool = true, requireAuthTime: Bool = false,
                 allowInsecureRequests: Bool = false, clockTolerance: TimeInterval = 30, httpTimeout: TimeInterval = 10,
@@ -151,6 +165,7 @@ public struct OIDCClientOptions: Sendable {
         self.par = par
         self.dpop = dpop
         self.requireDPoP = requireDPoP
+        self.dpopMode = dpopMode
         self.userinfoSignedResponseAlg = userinfoSignedResponseAlg
         self.encryption = encryption
         self.transactionStore = transactionStore
@@ -348,7 +363,7 @@ public final class OIDCClient: Sendable {
         usesPAR = parEndpoint != nil && (o.par != .never || m.requirePushedAuthorizationRequests)
 
         // DPoP (RFC 9449).
-        if let d = o.dpop {
+        if let d = Self.effectiveDPoP(o, m) {
             // The algorithm comes from the key; an explicit alg must fit it, and the provider must accept it.
             let offered = m.dpopSigningAlgValuesSupported
             func offeredCheck(_ alg: String) throws {
@@ -393,6 +408,15 @@ public final class OIDCClient: Sendable {
         metadata = m
         options = o
         await o.transactionStore.sweep(createdBefore: o.now().addingTimeInterval(-o.transactionTTL))
+    }
+
+    /// The DPoP settings ``OIDCClientOptions/dpopMode`` makes of ``OIDCClientOptions/dpop``, or nil for none.
+    static func effectiveDPoP(_ o: OIDCClientOptions, _ m: ProviderMetadata) -> DPoPOptions? {
+        switch o.dpopMode {
+        case .asConfigured: return o.dpop
+        case .always: return o.dpop ?? DPoPOptions()
+        case .auto: return m.dpopSigningAlgValuesSupported?.isEmpty == false ? (o.dpop ?? DPoPOptions()) : nil
+        }
     }
 
     /// Which security features are active, for display and audit.
