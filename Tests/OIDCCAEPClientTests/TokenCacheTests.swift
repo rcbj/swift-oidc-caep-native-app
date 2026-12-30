@@ -581,6 +581,49 @@ final class TokenCacheTests: XCTestCase {
         await first.close()
     }
 
+    func testALocalRetryLastsTheWindowPlusTheAbsoluteLifetimePlusAMinute() async throws {
+        XCTAssertEqual(SSFReceiver.defaultPendingRemovalLifetime(window: 900, absoluteLifetime: 30 * 86_400), 900 + 30 * 86_400 + 60)
+        XCTAssertEqual(SSFReceiver.defaultPendingRemovalLifetime(window: 900, absoluteLifetime: 0), 900 + 30 * 86_400 + 60,
+                       "an absolute lifetime that is off counts as 30 days")
+
+        let op = StubOP()
+        let store = FailingDeletesStore()
+        let client = try await makeClient(op)
+        let accounts = try await AccountManager(client: client, options: AccountManagerOptions(
+            store: store, cache: TokenCacheOptions(absoluteLifetime: 1000))).restore()
+        _ = try await accounts.signIn(using: StubBrowser(op: op)).account
+        await op.configure {
+            $0.sub = "user-2"
+            $0.sid = "sid-2"
+        }
+        let bob = try await accounts.addAccount(using: StubBrowser(op: op)).account
+        try await accounts.activate(bob.key)
+        let clock = TestClock()
+        let receiver = SSFReceiver(SSFReceiverConfiguration(transmitterIssuer: ISSUER, authorization: .oidc(client) { try await accounts.getTokenSet() },
+                                                            pollInterval: 3600, removalRedeliveryWindow: 100, transport: op, onEventReceived: nil,
+                                                            now: { clock.now }))
+        receiver.endsAccounts(accounts)
+        let lifetime = await receiver.pendingRemovalLifetime
+        XCTAssertEqual(lifetime, 100 + 1000 + 60)
+        await store.failDeletes(of: [plainTokenSlot(accountKey(iss: ISSUER, sub: "user-1"))])
+        _ = try await op.queueSET(type: CAEP.sessionRevoked, payload: [:], subId: Subject.issSub(ISSUER, "user-1"), jti: "bounded")
+        _ = try await receiver.start(catchUp: true)
+        await receiver.stop()
+        clock.advance(101)
+        try await receiver.poll()
+        var pending = await receiver.pendingRemovalCount
+        XCTAssertEqual(pending, 1, "past the window, on the local list")
+        clock.advance(1060 - 101)
+        try await receiver.poll()
+        pending = await receiver.pendingRemovalCount
+        XCTAssertEqual(pending, 1, "kept at exactly the window plus the absolute lifetime plus 60 s from the first failure")
+        clock.advance(1)
+        try await receiver.poll()
+        pending = await receiver.pendingRemovalCount
+        XCTAssertEqual(pending, 0, "and dropped a second later")
+        await accounts.close()
+    }
+
     func testALateEventEndsOnlySessionsFromBeforeIt() async throws {
         let (_, first, _, alice, _) = try await twoManagersWithAliceAndBob()
         // A first delivery of a SET issued an hour ago: alice signed in after it.

@@ -142,8 +142,10 @@ public struct SSFReceiverConfiguration: Sendable {
     /// The most time (seconds) one retry pass of the local list takes. Default 2.
     public var removalRetryTimeBudget: TimeInterval
     /// How long (seconds) after its first failure an entry stays on the local retry list; then it is dropped,
-    /// with one log line. Default 86,400 (a day).
-    public var pendingRemovalLifetime: TimeInterval
+    /// with one log line. Default nil: the redelivery window plus the token cache's absolute lifetime (of the
+    /// accounts ``SSFReceiver/endsAccounts(_:)`` was given; 30 days when that lifetime is off) plus 60 seconds,
+    /// so the entry outlives every session it could still end.
+    public var pendingRemovalLifetime: TimeInterval?
     /// How many SETs whose removal is failing are tracked for the redelivery window. One pushed out of the
     /// tracking is treated as past the window (refused and kept on the local retry list), never given a fresh
     /// window. Default 10,000.
@@ -170,7 +172,7 @@ public struct SSFReceiverConfiguration: Sendable {
                 pollInterval: TimeInterval = 5, maxEvents: Int = 25, clockTolerance: TimeInterval = 60, maxSetAge: TimeInterval = 0,
                 maxDeliveryAttempts: Int = 5, removalRedeliveryWindow: TimeInterval = 900, maxPendingRemovals: Int = 10_000,
                 removalRetriesPerPoll: Int = 100, removalRetryTimeBudget: TimeInterval = 2,
-                pendingRemovalLifetime: TimeInterval = 86_400, maxTrackedRemovalFailures: Int = 10_000,
+                pendingRemovalLifetime: TimeInterval? = nil, maxTrackedRemovalFailures: Int = 10_000,
                 allowInsecureRequests: Bool = false, trustedPollOrigins: [String] = [],
                 requireTyp: Bool = true, jtiCacheSize: Int = 10_000, httpTimeout: TimeInterval = 10,
                 transport: any HTTPTransport = URLSessionTransport(), onEventReceived: SecurityEventHandler? = logEventReceived,
@@ -229,6 +231,8 @@ private final class HandlerRegistry: @unchecked Sendable {
         var byType: [String: [SecurityEventHandler]] = [:]
         /// This library's own removals (``SSFReceiver/endsAccounts(_:)``), run before any handler of the app's.
         var removals: [String: [RemovalHandler]] = [:]
+        /// The longest absolute lifetime of the token caches the removals end sessions in (0: one is off).
+        var removalAbsoluteLifetimes: [TimeInterval] = []
         var any: [SecurityEventHandler] = []
         var unhandled: [SecurityEventHandler] = []
         var errors: [SSFErrorHandler] = []
@@ -322,6 +326,25 @@ public actor SSFReceiver {
     @discardableResult public nonisolated func onStreamUpdated(_ h: @escaping SecurityEventHandler) -> SSFReceiver { onEvent(SSF.streamUpdated, h) }
 
     /// A handler for any event type URI (CAEP, RISC, or your own).
+    /// The token cache absolute lifetime of a set of removals, for the local retry list's default lifetime.
+    nonisolated func noteRemovalAbsoluteLifetime(_ lifetime: TimeInterval) {
+        handlers.state.withLock { $0.removalAbsoluteLifetimes.append(lifetime) }
+    }
+
+    /// The default lifetime of a local retry: the redelivery window, plus the absolute lifetime (30 days when it
+    /// is off), plus 60 seconds.
+    static func defaultPendingRemovalLifetime(window: TimeInterval, absoluteLifetime: TimeInterval) -> TimeInterval {
+        window + (absoluteLifetime > 0 ? absoluteLifetime : 30 * 86_400) + 60
+    }
+
+    /// The lifetime in force: the configured one, or the default for the longest absolute lifetime registered
+    /// (one that is off counts as 30 days).
+    var pendingRemovalLifetime: TimeInterval {
+        if let configured = configuration.pendingRemovalLifetime { return configured }
+        let lifetimes = handlers.state.current.removalAbsoluteLifetimes.map { $0 > 0 ? $0 : 30 * 86_400 }
+        return Self.defaultPendingRemovalLifetime(window: configuration.removalRedeliveryWindow, absoluteLifetime: lifetimes.max() ?? 0)
+    }
+
     /// This library's own removal for an event type, run before every handler of the app's.
     nonisolated func onRemoval(_ eventType: String, _ handler: @escaping RemovalHandler) {
         handlers.state.withLock { $0.removals[eventType, default: []].append(handler) }
@@ -783,8 +806,9 @@ public actor SSFReceiver {
             untried -= 1
             tried += 1
             let item = pendingRemovals.removeFirst()
-            if now.timeIntervalSince(item.firstFailure) > configuration.pendingRemovalLifetime {
-                OIDCLog.log(.error, "Dropped SET \(item.jti) from the local retry list of security events: its removal kept failing for \(Int(configuration.pendingRemovalLifetime)) s")
+            let lifetime = pendingRemovalLifetime
+            if now.timeIntervalSince(item.firstFailure) > lifetime {
+                OIDCLog.log(.error, "Dropped SET \(item.jti) from the local retry list of security events: its removal kept failing for \(Int(lifetime)) s")
                 continue
             }
             var ok = true
