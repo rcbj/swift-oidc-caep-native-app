@@ -338,7 +338,9 @@ public actor SSFReceiver {
     private var removalFirstFailure: [String: TrackedRemoval] = [:]
     /// Oldest first, for evicting from `removalFirstFailure`.
     private var removalFailureOrder: [String] = []
-    /// Pushed SETs already refused onto the local retry list (bounded like that list, oldest first out).
+    /// Pushed SETs already refused onto the local retry list (bounded like that list, oldest first out). Once a
+    /// jti is pushed out of it, a re-push whose removal fails again can add a second entry for it: bounded by
+    /// the list's cap, and harmless, since retrying a removal that already ran removes nothing more.
     private var refusedPushes: Set<String> = []
     private var refusedPushOrder: [String] = []
     private var pendingRemovals: [PendingRemoval] = []

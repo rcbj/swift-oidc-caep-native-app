@@ -1256,6 +1256,12 @@ final class TokenCacheTests: XCTestCase {
         clock = TestClock()
         rx = try await receiver(op, clock: clock, maxTracked: 1)
         rx.endsAccounts(lagging)
+        // Sees each local retry of "first" and the capture it carried.
+        let retries = Locked<[String?]>([])
+        let aliceKey = alice.key
+        rx.onRemoval(CAEP.sessionRevoked) { evt, context in
+            if context.pastWindow, evt.jti == "first" { retries.withLock { $0.append(context.state.marker(aliceKey)) } }
+        }
         _ = try await op.queueSET(type: CAEP.sessionRevoked, payload: [:], subId: Subject.issSub(ISSUER, "user-1"), jti: "first")
         _ = try await rx.start(catchUp: true)
         await rx.stop()
@@ -1267,7 +1273,68 @@ final class TokenCacheTests: XCTestCase {
         XCTAssertNotNil(newer, "the sign-in made after the first failure is kept")
         pending = await rx.pendingRemovalCount
         XCTAssertEqual(pending, 0, "and the evicted SET's retry is done, not a failure")
+        XCTAssertEqual(retries.current.count, 1, "the evicted SET was retried locally once")
+        XCTAssertNotNil(retries.current.first ?? nil, "carrying the marker captured at its first failure")
         await lagging.close()
+    }
+
+    func testTwoForgetsTogetherForgetOnceAndASignInDuringTheDeleteIsKept() async throws {
+        let op = StubOP()
+        let client = try await makeClient(op)
+        let store = SlowDeletesStore()
+        let accounts = try await AccountManager(client: client, options: AccountManagerOptions(store: store)).restore()
+        let alice = try await accounts.signIn(using: StubBrowser(op: op)).account
+        _ = try await accounts.signOut(alice.key, revoke: false, endSession: false)
+        let forgotten = Locked(0)
+        let sub = accounts.events.subscribe { if case .forgotten = $0 { forgotten.withLock { $0 += 1 } } }
+        defer { sub.cancel() }
+        async let one: Void = accounts.forget(alice.key)
+        async let two: Void = accounts.forget(alice.key)
+        _ = try await (one, two)
+        XCTAssertEqual(forgotten.current, 1)
+        let gone = await accounts.get(alice.key)
+        XCTAssertNil(gone)
+
+        // A sign-in that finishes while the tokens are being deleted keeps the account.
+        let bob = try await accounts.signIn(using: StubBrowser(op: op)).account
+        _ = try await accounts.signOut(bob.key, revoke: false, endSession: false)
+        await store.afterNextDelete { _ = try? await accounts.signIn(using: StubBrowser(op: op)) }
+        do {
+            try await accounts.forget(bob.key)
+            XCTFail("an account signed in during the forget was forgotten")
+        } catch let e as OIDCError {
+            XCTAssertEqual(e.code, "account_signed_in")
+        }
+        let status = await accounts.get(bob.key)?.status
+        XCTAssertEqual(status, .signedIn)
+        let held = try await accounts.tokens.get(bob.key)
+        XCTAssertNotNil(held)
+        XCTAssertEqual(forgotten.current, 1)
+        await accounts.close()
+    }
+
+    func testASignOutOfEveryAccountThatFailsPartWayStillDeactivatesAndAnnounces() async throws {
+        let store = FailingDeletesStore()
+        let (_, accounts, alice, bob) = try await aliceAndBobOver(store)
+        try await accounts.activate(alice.key)
+        let changes = Locked(0)
+        let sub = accounts.events.subscribe { if case .change = $0 { changes.withLock { $0 += 1 } } }
+        defer { sub.cancel() }
+        await store.failDeletes(of: [plainTokenSlot(bob.key)])
+        do {
+            _ = try await accounts.signOutAll(revoke: false, endSession: false)
+            XCTFail("a failed delete was taken as a sign-out")
+        } catch let e as OIDCError {
+            XCTAssertEqual(e.code, "test_store_down")
+        }
+        let aliceStatus = await accounts.get(alice.key)?.status
+        let bobStatus = await accounts.get(bob.key)?.status
+        XCTAssertEqual(aliceStatus, .signedOut)
+        XCTAssertEqual(bobStatus, .signedIn)
+        let active = await accounts.active
+        XCTAssertNil(active, "the signed-out active account is deactivated")
+        XCTAssertGreaterThan(changes.current, 0)
+        await accounts.close()
     }
 
     func testAPushedSetSentAgainAfterItWasRefusedAddsNoSecondRetryEntry() async throws {
@@ -1483,6 +1550,31 @@ actor TouchingStore: TokenStore {
             remaining -= 1
             await hook()
         }
+        guard values[key] == expected else { return false }
+        values[key] = next
+        return true
+    }
+}
+
+/// A store whose deletes take a moment, and that runs a hook once right after the next delete.
+actor SlowDeletesStore: TokenStore {
+    var values: [String: Data] = [:]
+    private var hook: (@Sendable () async -> Void)?
+    nonisolated var isPersistent: Bool { false }
+    nonisolated var defaultCacheKeyProvider: (any CacheKeyProvider)? { nil }
+
+    func afterNextDelete(_ hook: @escaping @Sendable () async -> Void) { self.hook = hook }
+    func get(_ key: String) -> Data? { values[key] }
+    func set(_ key: String, _ value: Data) { values[key] = value }
+    func delete(_ key: String) async {
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        values[key] = nil
+        if let hook {
+            self.hook = nil
+            await hook()
+        }
+    }
+    func compareAndSet(_ key: String, expected: Data?, _ next: Data?) -> Bool {
         guard values[key] == expected else { return false }
         values[key] = next
         return true

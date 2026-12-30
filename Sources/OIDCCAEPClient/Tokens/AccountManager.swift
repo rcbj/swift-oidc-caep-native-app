@@ -420,14 +420,22 @@ public actor AccountManager {
     @discardableResult
     public func signOutAll(revoke: Bool = true, endSession: Bool = true, postLogoutRedirectURI: URL? = nil) async throws -> EndSessionRequest? {
         let previous = active
-        for a in list() where a.status == .signedIn || a.status == .tokensMissing {
-            guard let left = try await leave(a.key, status: .signedOut, revoke: revoke, reason: nil) else { continue }
-            let account = left.0
-            events.emit(.signedOut(account))
+        var failure: Error?
+        do {
+            for a in list() where a.status == .signedIn || a.status == .tokensMissing {
+                guard let left = try await leave(a.key, status: .signedOut, revoke: revoke, reason: nil) else { continue }
+                let account = left.0
+                events.emit(.signedOut(account))
+            }
+        } catch {
+            // The accounts already signed out are announced and deactivated like a full pass; then it fails.
+            failure = error
         }
-        if activeKeyValue != nil { await deactivate() }
-        if let previous { events.emit(.activated(nil, previous: accounts[previous.key])) }
+        // After a failure the active account stays active only if it is still signed in.
+        if let key = activeKeyValue, failure == nil || accounts[key]?.status != .signedIn { await deactivate() }
+        if let previous, activeKeyValue == nil { events.emit(.activated(nil, previous: accounts[previous.key])) }
         events.emit(.change)
+        if let failure { throw failure }
         guard endSession else { return nil }
         return try await client.createEndSessionRequest(postLogoutRedirectURI: postLogoutRedirectURI, context: ["all": true])
     }
@@ -462,6 +470,11 @@ public actor AccountManager {
         if a.status == .signedIn { throw OIDCError(kind: .general, "Sign the account out before forgetting it", code: "account_signed_in") }
         // First, so an index key that cannot be had (or a store that fails the delete) leaves the list as it was.
         _ = try await tokens.delete(key)
+        // The delete waited: another forget may have finished meanwhile, or a sign-in to the account.
+        guard let current = accounts[key] else { return }
+        if current.status == .signedIn {
+            throw OIDCError(kind: .general, "The account was signed in while it was being forgotten", code: "account_signed_in")
+        }
         accounts[key] = nil
         try await persist()
         if activeKeyValue == key {
