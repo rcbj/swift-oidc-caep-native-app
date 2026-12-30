@@ -475,9 +475,10 @@ public actor AccountManager {
                                                 RISC.credentialCompromise, RISC.identifierChanged]
 
     /// Ends every account a security event is about, when it is one of ``endingEvents``, and returns them: their
-    /// tokens are removed from the store, so every manager over the same store loses them too. An event naming a
-    /// session (an SSF complex subject with `session`) ends only the account holding that `sid`; otherwise every
-    /// account of the subject. A token-claims-change ends the account too: its next sign-in (or ``resume(_:_:)``)
+    /// tokens are removed from the store, so every manager over the same store loses them too. A CAEP
+    /// session-revoked naming a session (an SSF complex subject with `session`) ends only the account holding that
+    /// `sid`. Every other ending event is about the person: with a `user` beside the session, every account of that
+    /// user; with a session alone, every account of the people holding it. A token-claims-change ends the account too: its next sign-in (or ``resume(_:_:)``)
     /// brings tokens with the new claims. Any other event changes nothing.
     ///
     /// Nothing calls this unless the app wires a receiver to it: ``SSFReceiver/endsAccounts(_:)``.
@@ -493,22 +494,23 @@ public actor AccountManager {
     /// Clock difference allowed between the transmitter's `iat` and this device's session times.
     public static let securityEventGrace: TimeInterval = 60
 
-    /// `retriedAsOf` (a retry, seconds since 1970: the earlier of the SET's `iat` and when it first failed): only
-    /// sessions written at or before it plus ``securityEventGrace``, or at an unknown time, are ended, so a sign-in
-    /// made after the event is kept however late the retry runs.
+    /// Only sessions written at or before the event plus ``securityEventGrace``, or at an unknown time, are ended,
+    /// so a sign-in made after the event is kept however late the event arrives. The event's time is the earlier
+    /// of its SET `iat` and its arrival; for a retry (`retriedAsOf`, seconds since 1970) the earlier of its `iat`
+    /// and its first failed arrival.
     func applySecurityEvent(_ event: SecurityEvent, retriedAsOf: Double?) async throws -> [Account] {
         guard Self.endingEvents.contains(event.type), let subject = event.subject else { return [] }
         let reason = event.reasonUser?["en"] ?? Self.defaultReason(event.name)
-        // A first delivery ends every session it names (removed by compare-and-set, a failure thrown); a retry only
-        // those from before it.
-        let cutoff = retriedAsOf.map { $0 + Self.securityEventGrace } ?? .infinity
+        let arrival = now.timeIntervalSince1970
+        let asOf = retriedAsOf ?? (event.iat > 0 ? min(event.iat, arrival) : arrival)
+        let cutoff = asOf + Self.securityEventGrace
         // The stored list, not only this manager's copy: another manager over the store may have added the account.
         await adoptStoredAccounts()
         var ended: [Account] = []
         var failure: Error?
         // Every account is tried: one that cannot be removed does not keep the others signed in. Each removed one
         // is announced (`ended`) as it goes; the pass then fails once, so the event is tried again.
-        for a in accountsForSubject(subject) where a.status == .signedIn || a.status == .tokensMissing {
+        for a in accountsEnded(by: event.type, subject) where a.status == .signedIn || a.status == .tokensMissing {
             do {
                 if let after = try await end(a.key, reason: reason, createdAtOrBefore: cutoff) { ended.append(after) }
             } catch {
@@ -517,6 +519,22 @@ public actor AccountManager {
         }
         if let failure { throw failure }
         return ended
+    }
+
+    /// The accounts an ending event is about. Only a CAEP session-revoked narrows to a session: any other ending
+    /// event is about the person, so a session in its subject names whose accounts end. With other members (a
+    /// `user`), the session is set aside and those decide; naming a session alone, every account of the people
+    /// holding that session ends, or that session's accounts when no owner is found.
+    private func accountsEnded(by type: String, _ subject: JSONObject) -> [Account] {
+        guard type != CAEP.sessionRevoked, subject.string("format") == "complex",
+              let session = subject["session"], session != .null else { return accountsForSubject(subject) }
+        var person = subject
+        person["session"] = nil
+        if person.contains(where: { $0.key != "format" && $0.value != .null }) { return accountsForSubject(person) }
+        let holders = accountsForSubject(subject)
+        let owners = Set(holders.map { "\($0.iss)\n\($0.sub)" })
+        let all = list().filter { owners.contains("\($0.iss)\n\($0.sub)") }
+        return all.isEmpty ? holders : all
     }
 
     private static func defaultReason(_ name: String) -> String {

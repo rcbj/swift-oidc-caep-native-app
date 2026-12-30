@@ -420,7 +420,8 @@ final class TokenCacheTests: XCTestCase {
     }
 
     private func event(_ type: String, _ subject: JSONObject) -> SecurityEvent {
-        SecurityEvent(type: type, payload: [:], set: ["sub_id": .object(subject), "jti": "j", "iss": .string(ISSUER), "iat": 1], raw: "")
+        SecurityEvent(type: type, payload: [:], set: ["sub_id": .object(subject), "jti": "j", "iss": .string(ISSUER),
+                                                      "iat": .number(Date().timeIntervalSince1970)], raw: "")
     }
 
     func testEachEndingEventRemovesExactlyTheAccountItIsAbout() async throws {
@@ -449,6 +450,41 @@ final class TokenCacheTests: XCTestCase {
         XCTAssertEqual(ended.map(\.key), [bob.key])
         let aliceTokens = try await first.tokens.get(alice.key)
         XCTAssertNotNil(aliceTokens)
+    }
+
+    func testOnlySessionRevokedNarrowsToASessionAndASessionAloneNamesItsOwners() async throws {
+        // A user and another of bob's sessions: an account-wide event ends bob all the same.
+        var (_, first, second, alice, bob) = try await twoManagersWithAliceAndBob()
+        let elsewhere = Subject.complex(["user": .object(Subject.issSub(ISSUER, "user-2")), "session": .object(Subject.opaque("sid-other"))])
+        let disabled = try await second.applySecurityEvent(event(RISC.accountDisabled, elsewhere))
+        XCTAssertEqual(disabled.map(\.key), [bob.key])
+        let aliceKept = try await first.tokens.get(alice.key)
+        XCTAssertNotNil(aliceKept)
+        await first.close()
+        await second.close()
+
+        // A session alone: an account-wide event ends its owner's accounts; a session-revoked only that session.
+        (_, first, second, alice, bob) = try await twoManagersWithAliceAndBob()
+        let sessionOnly = Subject.complex(["session": .object(Subject.opaque("sid-2"))])
+        let revoked = try await second.applySecurityEvent(event(CAEP.credentialChange, sessionOnly))
+        XCTAssertEqual(revoked.map(\.key), [bob.key], "the owner of sid-2")
+        let none = try await second.applySecurityEvent(event(CAEP.sessionRevoked, Subject.complex(["session": .object(Subject.opaque("sid-unknown"))])))
+        XCTAssertEqual(none.count, 0)
+        await first.close()
+        await second.close()
+    }
+
+    func testALateEventEndsOnlySessionsFromBeforeIt() async throws {
+        let (_, first, _, alice, _) = try await twoManagersWithAliceAndBob()
+        // A first delivery of a SET issued an hour ago: alice signed in after it.
+        let late = SecurityEvent(type: CAEP.sessionRevoked, payload: [:],
+                                 set: ["sub_id": .object(Subject.issSub(ISSUER, "user-1")), "jti": "late",
+                                       "iat": .number(Date().timeIntervalSince1970 - 3600)], raw: "")
+        let ended = try await first.applySecurityEvent(late)
+        XCTAssertEqual(ended.count, 0, "a sign-in after the event plus 60 s is kept")
+        let kept = try await first.tokens.get(alice.key)
+        XCTAssertNotNil(kept)
+        await first.close()
     }
 
     func testOtherEventsEndNothing() async throws {
@@ -544,7 +580,8 @@ final class TokenCacheTests: XCTestCase {
 
     func testARetryIsAsOfTheEarlierOfTheSetsIatAndItsFirstFailure() {
         let evt = event(CAEP.sessionRevoked, Subject.issSub(ISSUER, "user-1"))
-        XCTAssertEqual(SSFReceiver.retriedAsOf(evt, Date(timeIntervalSince1970: 500)), 1, "iat 1 is earlier")
+        let early = SecurityEvent(type: CAEP.sessionRevoked, payload: [:], set: ["jti": "j", "iat": 1, "sub_id": .object(evt.subject ?? [:])], raw: "")
+        XCTAssertEqual(SSFReceiver.retriedAsOf(early, Date(timeIntervalSince1970: 500)), 1, "iat 1 is earlier")
         let late = SecurityEvent(type: CAEP.sessionRevoked, payload: [:], set: ["jti": "j", "iat": 900], raw: "")
         XCTAssertEqual(SSFReceiver.retriedAsOf(late, Date(timeIntervalSince1970: 500)), 500, "an iat after the first arrival is not trusted")
     }
