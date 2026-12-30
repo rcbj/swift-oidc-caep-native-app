@@ -149,6 +149,8 @@ actor StubOP: HTTPTransport {
     }
 
     var queuedCount: Int { queued.count }
+    /// Stops sending the queued SETs again, as a transmitter that gave up on them.
+    func dropQueued() { queued.removeAll() }
     var streamCount: Int { streams.count }
     func stream(_ id: String) -> JSONObject? { streams[id] }
 

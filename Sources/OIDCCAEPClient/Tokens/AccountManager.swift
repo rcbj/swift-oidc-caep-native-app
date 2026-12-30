@@ -444,10 +444,10 @@ public actor AccountManager {
     /// `createdAtOrBefore`: end only a session written then or earlier (or at an unknown time); nil when a newer
     /// session was kept.
     private func end(_ key: String, reason: String?, createdAtOrBefore cutoff: Double?,
-                     unreadable: TokenManager.UnreadableRemoval = .refuse) async throws -> Account? {
+                     unreadable: TokenManager.UnreadableRemoval = .refuse, context: RemovalContext? = nil) async throws -> Account? {
         guard let a = accounts[key], a.status == .signedIn || a.status == .tokensMissing else { return accounts[key] }
         guard let left = try await leave(key, status: .ended, revoke: false, reason: reason, createdAtOrBefore: cutoff,
-                                         unreadable: unreadable) else { return nil }
+                                         unreadable: unreadable, context: context) else { return nil }
         let account = left.0
         // During its onActivate the account is not active yet; activation sees the status when the hook returns.
         if activating != key { await afterLeaving(key) }
@@ -495,7 +495,7 @@ public actor AccountManager {
     /// again.
     @discardableResult
     public func applySecurityEvent(_ event: SecurityEvent) async throws -> [Account] {
-        try await applySecurityEvent(event, retriedAsOf: nil)
+        try await applySecurityEvent(event, context: nil)
     }
 
     /// Clock difference allowed between the transmitter's `iat` and this device's session times.
@@ -508,15 +508,18 @@ public actor AccountManager {
     ///
     /// Tokens under a cache key this process lacks are not deleted: the call fails, so the event comes again.
     /// The first time the stored account list is read for the event, the sign-in markers of such tokens are
-    /// captured. Past the redelivery window (`pastWindow`) only the captured ones still carrying the same marker
-    /// are deleted, by compare-and-set; one not captured is a newer sign-in and is kept. An account list this
-    /// process cannot read fails the call and captures nothing; the first retry that can read it makes the
-    /// capture, and past the window deletes what it captured.
-    func applySecurityEvent(_ event: SecurityEvent, retriedAsOf: Double?, pastWindow: Bool = false) async throws -> [Account] {
+    /// captured, in `context`, which the receiver keeps with the event's tracking and retry entry. Past the
+    /// redelivery window only the captured ones still carrying the same marker are deleted, by compare-and-set;
+    /// one not captured is a newer sign-in and is kept. An account list this process cannot read fails the call
+    /// and captures nothing; the first retry that can read it makes the capture, and past the window deletes what
+    /// it captured. `onLeave` runs once per account per event, not again at each redelivery.
+    func applySecurityEvent(_ event: SecurityEvent, context: RemovalContext?) async throws -> [Account] {
         guard Self.endingEvents.contains(event.type), let subject = event.subject else { return [] }
+        let context = context ?? RemovalContext(retriedAsOf: nil, pastWindow: false)
+        let pastWindow = context.pastWindow
         let reason = event.reasonUser?["en"] ?? Self.defaultReason(event.name)
         let arrival = now.timeIntervalSince1970
-        let asOf = retriedAsOf ?? (event.iat > 0 ? min(event.iat, arrival) : arrival)
+        let asOf = context.retriedAsOf ?? (event.iat > 0 ? min(event.iat, arrival) : arrival)
         let cutoff = asOf + Self.securityEventGrace
         // The stored list, not only this manager's copy: another manager over the store may have added the account.
         // One this process cannot read fails the event, so it stays pending until a delivery or retry can read it.
@@ -524,22 +527,28 @@ public actor AccountManager {
             for a in stored where accounts[a.key] == nil { accounts[a.key] = a }
         }
         // The first readable listing for this event is its capture.
-        let firstListing = capturedMarkers[event.jti] == nil
-        if firstListing { beginCapture(event.jti) }
+        var firstListing = false
+        if case .listNotRead = context.state.capture {
+            firstListing = true
+            context.update { $0.capture = .captured([:]) }
+        }
         var ended: [Account] = []
         var failure: Error?
         // Every account is tried: one that cannot be removed does not keep the others signed in. Each removed one
         // is announced (`ended`) as it goes; the pass then fails once, so the event is tried again.
         for a in accountsEnded(by: event.type, subject) where a.status == .signedIn || a.status == .tokensMissing {
-            let policy: TokenManager.UnreadableRemoval = pastWindow && !firstListing ? .ifGeneration(capturedMarkers[event.jti]?[a.key]) : .refuse
+            let policy: TokenManager.UnreadableRemoval = pastWindow && !firstListing ? .ifGeneration(context.state.marker(a.key)) : .refuse
             do {
-                if let after = try await end(a.key, reason: reason, createdAtOrBefore: cutoff, unreadable: policy) { ended.append(after) }
+                if let after = try await end(a.key, reason: reason, createdAtOrBefore: cutoff, unreadable: policy, context: context) {
+                    ended.append(after)
+                }
             } catch let e as UnreadableTokens {
-                if firstListing, let generation = e.generation { capturedMarkers[event.jti]?[a.key] = generation }
+                if firstListing, let generation = e.generation { context.update { $0.capture = $0.capture.adding(a.key, generation) } }
                 if pastWindow, firstListing, let generation = e.generation {
                     // Past the window, this listing is the capture: that sign-in is deleted now.
                     do {
-                        if let after = try await end(a.key, reason: reason, createdAtOrBefore: cutoff, unreadable: .ifGeneration(generation)) {
+                        if let after = try await end(a.key, reason: reason, createdAtOrBefore: cutoff, unreadable: .ifGeneration(generation),
+                                                     context: context) {
                             ended.append(after)
                         }
                     } catch {
@@ -553,22 +562,8 @@ public actor AccountManager {
             }
         }
         if let failure { throw failure }
-        if capturedMarkers.removeValue(forKey: event.jti) != nil { capturedOrder.removeAll { $0 == event.jti } }
         return ended
     }
-
-    /// Starts an event's capture: the sign-in markers of the unreadable tokens its first readable listing finds.
-    private func beginCapture(_ jti: String) {
-        capturedOrder.append(jti)
-        capturedMarkers[jti] = [:]
-        while capturedOrder.count > Self.maxCapturedEvents {
-            capturedMarkers[capturedOrder.removeFirst()] = nil
-        }
-    }
-
-    private static let maxCapturedEvents = 10_000
-    private var capturedMarkers: [String: [String: String]] = [:]
-    private var capturedOrder: [String] = []
 
     /// The accounts an ending event is about. Only a CAEP session-revoked narrows to a session: any other ending
     /// event is about the person, so a session in its subject names whose accounts end. With other members (a
@@ -624,16 +619,20 @@ public actor AccountManager {
         return a
     }
 
-    /// Runs onLeave, drops the tokens and records the new status.
+    /// Runs onLeave, drops the tokens and records the new status, only once the tokens are gone: a failure to
+    /// remove them throws before the status changes.
     /// `createdAtOrBefore` (a security event): the session is left only if its tokens were written then or earlier,
-    /// or at an unknown time, and a failure to remove them throws before the status changes. Nil when it was kept.
+    /// or at an unknown time. Nil when it was kept. With a `context`, onLeave runs once per account for the event.
     private func leave(_ key: String, status: Account.Status, revoke: Bool, reason: String?,
                        createdAtOrBefore cutoff: Double? = nil,
-                       unreadable: TokenManager.UnreadableRemoval = .refuse) async throws -> (Account, String?)? {
+                       unreadable: TokenManager.UnreadableRemoval = .refuse,
+                       context: RemovalContext? = nil) async throws -> (Account, String?)? {
         let a = try mustGet(key)
         if let cutoff, let created = try? await tokens.sessionCreatedAt(key), created > cutoff { return nil }
-        let cached = try? await tokens.get(key)
-        if cached != nil, let onLeave = options.onLeave {
+        // Not a use: reading the tokens to leave does not move the idle timeout.
+        let cached = try? await tokens.peek(key)
+        if cached != nil, let onLeave = options.onLeave, !(context?.state.left.contains(key) ?? false) {
+            context?.update { _ = $0.left.insert(key) }
             let tokens = self.tokens
             await onLeave(a, AccountAccess { force in try await tokens.getTokenSet(key, forceRefresh: force) })
         }
@@ -645,7 +644,9 @@ public actor AccountManager {
             case .unreadable(let generation): throw UnreadableTokens(generation: generation)
             }
         } else {
-            _ = try? await tokens.delete(key, revoke: revoke)
+            // A key problem in decrypting never fails this; an index key that cannot be had does, since without it
+            // the entry cannot be found.
+            _ = try await tokens.delete(key, revoke: revoke)
         }
         setStatus(key, status)
         if let reason { accounts[key]?.endedReason = reason }
@@ -719,8 +720,10 @@ public actor AccountManager {
 
     /// Writes the account list; never over a list this process cannot read (another process's cache key).
     private func persist() async throws {
-        if case .unreadable = try await listCache.read(options.storeKey, touch: false) { throw TokenManager.unreadable(options.storeKey) }
         try await persistLock.withLock("accounts") {
+            if case .unreadable = try await self.listCache.read(self.options.storeKey, touch: false) {
+                throw TokenManager.unreadable(self.options.storeKey)
+            }
             let snapshot = await self.list()
             let data = try JSONEncoder().encode(snapshot)
             try await self.listCache.write(self.options.storeKey, try JSONValue.object(["accounts": try JSONValue.parse(data)]).jsonData())

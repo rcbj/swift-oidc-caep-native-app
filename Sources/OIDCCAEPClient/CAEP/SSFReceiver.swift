@@ -205,10 +205,64 @@ public struct SSFReceiverConfiguration: Sendable {
     }
 }
 
-/// One of this library's own removals: the event; for a retry the time it is retried as of (the earlier of its
-/// `iat` and its first failed arrival, seconds since 1970), nil on a first delivery; and whether it is past the
-/// redelivery window (a retry from the local list).
-typealias RemovalHandler = @Sendable (SecurityEvent, Double?, Bool) async throws -> Void
+/// One of this library's own removals: the event, and what this try of it knows (``RemovalContext``).
+typealias RemovalHandler = @Sendable (SecurityEvent, RemovalContext) async throws -> Void
+
+/// What the earlier tries of one event's removal left behind, kept with the event's tracking and retry entry.
+struct RemovalState: Sendable {
+    enum Capture: Sendable {
+        /// The account list has not been read for this event yet.
+        case listNotRead
+        /// The sign-in markers of the unreadable tokens the first readable listing found, by account key.
+        case captured([String: String])
+
+        func adding(_ key: String, _ generation: String) -> Capture {
+            guard case .captured(var markers) = self, markers[key] == nil else { return self }
+            markers[key] = generation
+            return .captured(markers)
+        }
+    }
+
+    var capture: Capture = .listNotRead
+    /// The accounts whose onLeave already ran for this event.
+    var left: Set<String> = []
+
+    func marker(_ key: String) -> String? {
+        if case .captured(let markers) = capture { return markers[key] }
+        return nil
+    }
+}
+
+/// One try of an event's removal: for a retry the time it is retried as of (the earlier of its `iat` and its
+/// first failed arrival, seconds since 1970), nil on a first delivery; whether it is past the redelivery window;
+/// and the state the removal reads and updates.
+final class RemovalContext: Sendable {
+    let retriedAsOf: Double?
+    let pastWindow: Bool
+    private let current: Locked<RemovalState>
+
+    init(retriedAsOf: Double?, pastWindow: Bool, state: RemovalState = RemovalState()) {
+        self.retriedAsOf = retriedAsOf
+        self.pastWindow = pastWindow
+        current = Locked(state)
+    }
+
+    var state: RemovalState { current.current }
+
+    func update(_ change: (inout RemovalState) -> Void) {
+        current.withLock { change(&$0) }
+    }
+}
+
+/// A SET whose removal failed and is inside its redelivery window.
+struct TrackedRemoval: Sendable {
+    let first: Date
+    /// The SET's `iat`.
+    let issued: Double?
+    var items: [PendingRemoval]
+    /// Received through ``SSFReceiver/receiveSet(_:)`` (push), not polled: no `setErrs`.
+    let push: Bool
+}
 
 /// A SET whose removal kept failing past ``SSFReceiverConfiguration/removalRedeliveryWindow``: only what
 /// retrying the removal needs. `iat` is the earlier of the SET's `iat` and its first failed arrival.
@@ -219,6 +273,7 @@ struct PendingRemoval: Sendable {
     let iat: Double
     /// When its removal first failed; past ``SSFReceiverConfiguration/pendingRemovalLifetime`` from it the entry is dropped.
     let firstFailure: Date
+    var state = RemovalState()
 
     var event: SecurityEvent {
         SecurityEvent(type: type, payload: [:], set: ["jti": .string(jti), "iat": .number(iat), "sub_id": .object(subject)], raw: "")
@@ -279,7 +334,7 @@ public actor SSFReceiver {
     private var pendingErrs: [String: JSONValue] = [:]
     private var attempts: [String: Int] = [:]
     /// When each SET's removal first failed (the redelivery window counts from it), and what retrying it needs.
-    private var removalFirstFailure: [String: (first: Date, items: [PendingRemoval])] = [:]
+    private var removalFirstFailure: [String: TrackedRemoval] = [:]
     /// Oldest first, for evicting from `removalFirstFailure`.
     private var removalFailureOrder: [String] = []
     private var pendingRemovals: [PendingRemoval] = []
@@ -565,12 +620,25 @@ public actor SSFReceiver {
 
     /// Validates a SET and runs its handlers. Use this for SETs received through your own transport.
     /// Returns the dispatched events (empty for a replayed `jti`).
+    ///
+    /// When this library's removal of the accounts the SET names fails, this throws (`removal_failed`), so a push
+    /// endpoint answers an error and the transmitter sends the SET again. Its redelivery window and local retry
+    /// list are the same as polling's.
     @discardableResult
     public func receiveSet(_ token: String) async throws -> [SecurityEvent] {
         let events = try await validateSet(token)
-        _ = await dispatchAll(events, logRemovalFailures: true)
+        guard let jti = events.first?.jti else { return events }
+        let outcome = await dispatchAll(events, logRemovalFailures: removalFirstFailure[jti] == nil)
+        let verdict = outcome.hasRemovals ? receivedWithRemovals(jti, events, outcome, push: true) : .done
         await retryPendingRemovals()
-        return events
+        switch verdict {
+        case .done:
+            return events
+        case .redeliver:
+            throw OIDCError.ssf("Removing the accounts SET \(jti) names failed; send it again", code: "removal_failed")
+        case .refused:
+            throw OIDCError.ssf("Removing the accounts SET \(jti) names kept failing; it is refused and retried locally", code: "removal_failed")
+        }
     }
 
     /// Validates a SET (RFC 8417 / SSF 1.0 §4) without dispatching it. A replayed `jti` returns an empty array.
@@ -714,7 +782,7 @@ public actor SSFReceiver {
         }
         let outcome = await dispatchAll(events, logRemovalFailures: removalFirstFailure[jti] == nil)
         if outcome.hasRemovals {
-            receivedWithRemovals(jti, events, outcome)
+            _ = receivedWithRemovals(jti, events, outcome, push: false)
             return
         }
         let handled = outcome.handled
@@ -731,48 +799,68 @@ public actor SSFReceiver {
         if !pendingAcks.contains(jti) { pendingAcks.append(jti) }
     }
 
+    enum RemovalVerdict {
+        case done
+        /// Inside its window: left for the transmitter to send again.
+        case redeliver
+        /// Past it: refused and kept on the local retry list.
+        case refused
+    }
+
     /// A SET this library removes accounts on. Its removals ran first; a handler of the app's that threw after
     /// them was logged and does not hold the SET. A removal that failed leaves it for the transmitter to send
     /// again for ``SSFReceiverConfiguration/removalRedeliveryWindow`` from the first failure (logged once); then
     /// it is refused and its event, subject and `iat` kept on the local retry list (logged once).
-    private func receivedWithRemovals(_ jti: String, _ events: [SecurityEvent], _ outcome: DispatchOutcome) {
+    private func receivedWithRemovals(_ jti: String, _ events: [SecurityEvent], _ outcome: DispatchOutcome, push: Bool) -> RemovalVerdict {
         attempts[jti] = nil
         guard !outcome.removed else {
             if removalFirstFailure.removeValue(forKey: jti) != nil { removalFailureOrder.removeAll { $0 == jti } }
-            if !pendingAcks.contains(jti) { pendingAcks.append(jti) }
-            return
+            if !push, !pendingAcks.contains(jti) { pendingAcks.append(jti) }
+            return .done
         }
         // Already refused and kept locally (the refusal not yet sent): never a fresh window.
-        guard pendingErrs[jti] == nil else { return }
+        guard pendingErrs[jti] == nil else { return .refused }
         let first = removalFirstFailure[jti]?.first ?? now
         let items = events.compactMap { evt in
-            evt.subject.map { PendingRemoval(jti: jti, type: evt.type, subject: $0, iat: Self.retriedAsOf(evt, first), firstFailure: first) }
+            evt.subject.map {
+                PendingRemoval(jti: jti, type: evt.type, subject: $0, iat: Self.retriedAsOf(evt, first), firstFailure: first,
+                               state: outcome.states[evt.type] ?? RemovalState())
+            }
         }
-        // Past the window too when the SET itself is older than it: a SET that lost its tracking (pushed out of it,
-        // or a restart) is never given a fresh window.
         let issued = events.map(\.iat).filter { $0 > 0 }.min()
-        let tooOld = issued.map { now.timeIntervalSince1970 - $0 > configuration.removalRedeliveryWindow } ?? false
-        if !tooOld, now.timeIntervalSince(first) < configuration.removalRedeliveryWindow {
+        if !isPastWindow(first: first, issued: issued) {
             if removalFirstFailure[jti] == nil { removalFailureOrder.append(jti) }
-            removalFirstFailure[jti] = (first, items)
+            removalFirstFailure[jti] = TrackedRemoval(first: first, issued: issued, items: items, push: push)
             for evt in events { forgetJti(evt.jti) }
             // One pushed out of the tracking is past its window, never given a fresh one.
             while removalFailureOrder.count > max(configuration.maxTrackedRemovalFailures, 1) {
                 let evicted = removalFailureOrder.removeFirst()
-                if let tracked = removalFirstFailure.removeValue(forKey: evicted) { refuse(evicted, tracked.items) }
+                if let tracked = removalFirstFailure.removeValue(forKey: evicted) { refuse(evicted, tracked.items, push: tracked.push) }
             }
-            return
+            return .redeliver
         }
         if removalFirstFailure.removeValue(forKey: jti) != nil { removalFailureOrder.removeAll { $0 == jti } }
-        refuse(jti, items)
+        refuse(jti, items, push: push)
+        return .refused
+    }
+
+    /// Past the window from the first failure, or the SET itself older than the window: a SET that lost its
+    /// tracking (pushed out of it, or a restart) is never given a fresh window.
+    private func isPastWindow(first: Date, issued: Double?) -> Bool {
+        let window = configuration.removalRedeliveryWindow
+        if let issued, now.timeIntervalSince1970 - issued > window { return true }
+        return now.timeIntervalSince(first) >= window
     }
 
     /// Refuses a SET whose removal is past its window and keeps its removals on the local retry list (logged once).
-    private func refuse(_ jti: String, _ items: [PendingRemoval]) {
+    /// A polled SET is refused through `setErrs`; a pushed one was answered with an error already.
+    private func refuse(_ jti: String, _ items: [PendingRemoval], push: Bool) {
         // A redelivery before the transmitter has the refusal is a replay: never a fresh window.
         if seenJtis[jti] == nil { rememberJti(jti) }
         for item in items { queuePendingRemoval(item) }
-        pendingErrs[jti] = ["err": "invalid_request", "description": "The receiver could not apply this event; it retries it locally"]
+        if !push {
+            pendingErrs[jti] = ["err": "invalid_request", "description": "The receiver could not apply this event; it retries it locally"]
+        }
         emitError(OIDCError.ssf("Removing the accounts SET \(jti) names kept failing; it is refused and retried locally at each poll",
                                 code: "removal_failed"),
                   SSFErrorContext(phase: .handler, jti: jti))
@@ -797,6 +885,14 @@ public actor SSFReceiver {
     /// the back (a rotating cursor), without another log line. Running out of budget with entries left untried
     /// is logged once, until a pass reaches every entry again.
     private func retryPendingRemovals() async {
+        // A tracked failure whose window has passed is refused onto the list even if the transmitter has stopped
+        // sending it, so its removal is still retried.
+        for jti in removalFailureOrder {
+            guard let tracked = removalFirstFailure[jti], isPastWindow(first: tracked.first, issued: tracked.issued) else { continue }
+            removalFirstFailure[jti] = nil
+            removalFailureOrder.removeAll { $0 == jti }
+            refuse(jti, tracked.items, push: tracked.push)
+        }
         guard !pendingRemovals.isEmpty else { return }
         let started = ProcessInfo.processInfo.systemUptime
         var untried = pendingRemovals.count
@@ -805,16 +901,18 @@ public actor SSFReceiver {
               ProcessInfo.processInfo.systemUptime - started < configuration.removalRetryTimeBudget {
             untried -= 1
             tried += 1
-            let item = pendingRemovals.removeFirst()
+            var item = pendingRemovals.removeFirst()
             let lifetime = pendingRemovalLifetime
             if now.timeIntervalSince(item.firstFailure) > lifetime {
                 OIDCLog.log(.error, "Dropped SET \(item.jti) from the local retry list of security events: its removal kept failing for \(Int(lifetime)) s")
                 continue
             }
             var ok = true
+            let context = RemovalContext(retriedAsOf: item.iat, pastWindow: true, state: item.state)
             for removal in handlers.state.current.removals[item.type] ?? [] {
-                do { try await removal(item.event, item.iat, true) } catch { ok = false }
+                do { try await removal(item.event, context) } catch { ok = false }
             }
+            item.state = context.state
             if !ok { queuePendingRemoval(item) }
         }
         if untried > 0, !pendingRemovals.isEmpty {
@@ -905,6 +1003,8 @@ public actor SSFReceiver {
         var removed = true
         /// Every handler of the app's ran without throwing.
         var handled = true
+        /// What each event type's removal left behind.
+        var states: [String: RemovalState] = [:]
     }
 
     private func dispatchAll(_ events: [SecurityEvent], logRemovalFailures: Bool) async -> DispatchOutcome {
@@ -916,6 +1016,7 @@ public actor SSFReceiver {
             outcome.hasRemovals = outcome.hasRemovals || one.hasRemovals
             outcome.removed = outcome.removed && one.removed
             outcome.handled = outcome.handled && one.handled
+            outcome.states.merge(one.states) { _, b in b }
         }
         return outcome
     }
@@ -931,13 +1032,22 @@ public actor SSFReceiver {
         let removals = handlers.state.current.removals[evt.type] ?? []
         outcome.hasRemovals = !removals.isEmpty
         // A redelivery of a SET whose removal failed is a retry.
-        let retriedAsOf = removalFirstFailure[evt.jti].map { Self.retriedAsOf(evt, $0.first) }
+        let tracked = removalFirstFailure[evt.jti]
+        let retriedAsOf = tracked.map { Self.retriedAsOf(evt, $0.first) }
+        var state = tracked?.items.first { $0.type == evt.type }?.state ?? RemovalState()
+        if tracked == nil, !removals.isEmpty, isPastWindow(first: now, issued: evt.iat > 0 ? evt.iat : nil) {
+            // Past its window with no capture kept for it (lost to a restart): none is made now, so sign-ins under
+            // a key this process lacks are kept.
+            state.capture = .captured([:])
+        }
+        let context = RemovalContext(retriedAsOf: retriedAsOf, pastWindow: false, state: state)
         for removal in removals {
-            do { try await removal(evt, retriedAsOf, false) } catch {
+            do { try await removal(evt, context) } catch {
                 outcome.removed = false
                 if logRemovalFailures { emitError(.wrap(error), SSFErrorContext(phase: .handler, event: evt, willRetry: true)) }
             }
         }
+        if !removals.isEmpty { outcome.states[evt.type] = context.state }
         if let hook = configuration.onEventReceived {
             do { try await hook(evt) } catch { emitError(.wrap(error), SSFErrorContext(phase: .hook, event: evt)) }
         }

@@ -151,6 +151,19 @@ struct SecureCache: Sendable {
         try await store.delete(try await slot(key))
     }
 
+    /// Deletes the entry without decrypting it. An index key that cannot be had throws `cache_key_unavailable`:
+    /// without it the slot cannot be found.
+    func deleteFindingSlot(_ key: String) async throws {
+        let slot: String
+        do {
+            slot = try await self.slot(key)
+        } catch {
+            throw OIDCError(kind: .general, "The token cache's index key is unavailable, so the entry for \(key) cannot be found: \(OIDCError.wrap(error).message)",
+                            code: "cache_key_unavailable")
+        }
+        try await store.delete(slot)
+    }
+
     // MARK: The record and its envelope
 
     static func newGeneration() -> String { Base64URL.encode(secureRandom(12)) }

@@ -24,8 +24,8 @@ extension SSFReceiver {
     public nonisolated func endsAccounts(_ accounts: AccountManager) -> SSFReceiver {
         noteRemovalAbsoluteLifetime(accounts.tokens.cache.absoluteLifetime)
         for type in AccountManager.endingEvents {
-            onRemoval(type) { [weak accounts] event, retriedAsOf, pastWindow in
-                _ = try await accounts?.applySecurityEvent(event, retriedAsOf: retriedAsOf, pastWindow: pastWindow)
+            onRemoval(type) { [weak accounts] event, context in
+                _ = try await accounts?.applySecurityEvent(event, context: context)
             }
         }
         return self

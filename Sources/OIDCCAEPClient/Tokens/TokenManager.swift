@@ -103,6 +103,11 @@ public actor TokenManager {
         try await read(key)?.tokenSet
     }
 
+    /// The tokens for `key` without counting as a use (the idle timeout is left alone).
+    func peek(_ key: String) async throws -> TokenSet? {
+        try await read(key, touch: false)?.tokenSet
+    }
+
     static func unreadable(_ key: String) -> OIDCError {
         OIDCError(kind: .general, "The cached entry for \(key) is under a cache key this process does not have", code: "cache_entry_unreadable")
     }
@@ -204,13 +209,24 @@ public actor TokenManager {
             var attempts = 0
             while let current = seen, attempts < 8 {
                 attempts += 1
-                if try await cache.remove(key, expectedRaw: current.raw) { break }
-                guard let again = try await read(key, touch: false) else { break }
+                if try await cache.remove(key, expectedRaw: current.raw) {
+                    seen = nil
+                    break
+                }
+                guard let again = try await read(key, touch: false) else {
+                    seen = nil
+                    break
+                }
                 if again.tokenSet.refreshToken != sent {
                     scheduleTimer(key, again.tokenSet)
                     return again.tokenSet
                 }
                 seen = again.entry
+            }
+            if seen != nil {
+                // Every compare-and-set lost to another writer: the refused session is still stored.
+                throw OIDCError(kind: .general, "The tokens for \(key) kept changing while a refused refresh token was being removed",
+                                code: "cache_busy")
             }
             unschedule(key)
             events.emit(.expired(key: key))
@@ -247,9 +263,13 @@ public actor TokenManager {
     @discardableResult
     public func delete(_ key: String, revoke: Bool = false) async throws -> TokenSet? {
         let held = try await locks.withLock(Self.lockName(key)) { () -> TokenSet? in
-            // Unreadable here (another process's key) is still removed: a delete is a sign-out or a revocation.
-            let held = try? await self.get(key)
-            await self.drop(key, .removed(key: key))
+            // Unreadable here (another process's key, a key provider that cannot decrypt) is still removed: the slot
+            // is found from the index key alone. Without the index key it cannot be found, and that throws
+            // `cache_key_unavailable`; a store failure throws too. Either way nothing is announced as removed.
+            let held = try? await self.peek(key)
+            try await self.cache.deleteFindingSlot(key)
+            await self.unschedule(key)
+            self.events.emit(.removed(key: key))
             return held
         }
         if revoke, let held { await client.revokeQuietly(accessToken: held.accessToken, refreshToken: held.refreshToken) }
